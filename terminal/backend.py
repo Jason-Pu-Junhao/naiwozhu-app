@@ -140,10 +140,37 @@ def query(kind=None, range_id=None, start=None, end=None, course=None, text=None
     return _call("/api/query", body)
 
 
+def _valid_assignment(item):
+    return (isinstance(item, dict)
+            and type(item.get("id")) is int
+            and all(isinstance(item.get(key), str) and item[key].strip()
+                    for key in ("course", "title"))
+            and item.get("status") in ("submitted", "unsubmitted", "unknown")
+            and (item.get("due_at") is None or isinstance(item["due_at"], str)))
+
+
 def assignment_status(course, title):
     """按课程和作业名实时查询 Canvas 本人提交状态。"""
-    return _call("/api/canvas/assignment-status", {"course_kw": course, "title_kw": title},
-                 timeout=max(config.BACKEND_TIMEOUT, 30))
+    result = _call("/api/canvas/assignment-status", {"course_kw": course, "title_kw": title},
+                   timeout=max(config.BACKEND_TIMEOUT, 30))
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise BackendError("作业提交状态响应有误")
+    status = result.get("status")
+    if status == "not_found":
+        return result
+    assignment = result.get("assignment")
+    if status == "unknown" and assignment is None:
+        return result
+    if status in ("submitted", "unsubmitted", "unknown"):
+        if _valid_assignment(assignment) and assignment["status"] == status:
+            return result
+    if status == "ambiguous":
+        candidates = result.get("candidates")
+        if isinstance(candidates, list) and len(candidates) >= 2 and all(
+            _valid_assignment(item) for item in candidates
+        ):
+            return result
+    raise BackendError("作业提交状态响应有误")
 
 
 def manual_add(kind, title, due=None, start=None, end=None, location=None, course=None,

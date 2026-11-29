@@ -303,6 +303,22 @@ GET /api/items?hidden=1    → 反过来：只给被隐藏的那几条（恢复�
   `/api/status` 的 `remind` 字段回显当前生效值。
 - 终端怎么接（轮询、去重、模板、别做的事）见 `docs/交接_自动提醒.md`。
 
+### 2.7 `POST /api/canvas/assignment-status` —— 单项作业提交状态
+
+请求体包含非空字符串 `course_kw` 和 `title_kw`，缺少任一字段时返回 HTTP 400。
+查询实时访问电脑端配置的 Canvas 账号，也能找到已交或没有截止时间的作业。
+
+| `status` | 客户端处理 |
+|---|---|
+| `submitted` / `unsubmitted` | 根据 `assignment` 播报提交状态 |
+| `unknown` | 提示暂时无法确认。已匹配单项时可以附带 `assignment` |
+| `not_found` | 提示没有找到对应作业 |
+| `ambiguous` | 按 `candidates` 的顺序列出两条或更多作业，等待用户选择 |
+
+HTTP 200 的正常响应带有 `ok: true`。每条作业含整数 `id`、`course_id`、
+课程名 `course`、作业名 `title`、可空的 ISO 8601 字符串 `due_at` 以及单项 `status`。
+终端收到字段缺失或结构无效的响应时，提示暂时无法确认提交状态。
+
 ---
 
 ## 3. 条目长什么样

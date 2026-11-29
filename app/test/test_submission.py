@@ -165,6 +165,20 @@ class SubmissionTest(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=URLError("offline")):
             self.assertIn("暂时无法确认", self.ask())
 
+    def test_malformed_backend_reply_reports_unknown(self):
+        for body in (
+            [],
+            {"ok": False, "status": "submitted"},
+            {"ok": True, "status": "submitted"},
+            {"ok": True, "status": "unknown", "assignment": "invalid"},
+            {"ok": True, "status": "ambiguous", "candidates": []},
+            {"ok": True, "status": "ambiguous", "candidates": [{}, {}]},
+        ):
+            with self.subTest(body=body):
+                with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(body).encode())):
+                    self.assertIn("暂时无法确认第三次作业的提交状态", self.ask())
+                self.assertFalse(self.assistant._pending)
+
     def test_no_match(self):
         self.assignments[1] = [dict(ASSIGNMENT, name="第四次作业")]
         self.assertIn("没找到", self.ask())
