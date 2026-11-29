@@ -102,6 +102,9 @@ class DDLService:
         course_keys = next((names for names in COURSE_ALIASES.values() if course_key in names),
                            [course_key])
         title_key = _search_key(title_kw)
+        # 简称「第三」可以匹配「第3次作业」，但不能匹配「第30次作业」。
+        ordinal_boundary = r"(?!\d)" if re.search(r"第\d+$", title_key) else ""
+        title_pattern = re.compile(re.escape(title_key) + ordinal_boundary)
         matches = {}
         for course_id, course in self.course_map().items():
             course_name = _search_key(course)
@@ -112,7 +115,7 @@ class DDLService:
                 if not isinstance(assignment, dict):
                     raise CanvasError("Canvas 返回的作业格式有误")
                 title = assignment.get("name") or ""
-                if title_key not in _search_key(title):
+                if not title_pattern.search(_search_key(title)):
                     continue
                 assignment_id = assignment["id"]
                 due = _parse_dt(assignment.get("due_at"))

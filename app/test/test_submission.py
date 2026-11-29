@@ -126,6 +126,16 @@ class SubmissionTest(unittest.TestCase):
         self.assertEqual(self.backend_calls, [STATUS_PATH])
         self.model.assert_called_once()
 
+    def test_short_ordinal_does_not_match_a_longer_number(self):
+        self.model.return_value = '{"intent":"submission_status","course":"高数","title_kw":"第三"}'
+        self.assignments[1] = [
+            dict(ASSIGNMENT, submission={"workflow_state": "submitted"}),
+            dict(ASSIGNMENT, id=30, name="第３０次作业",
+                 submission={"workflow_state": "unsubmitted"}),
+        ]
+        self.assertIn("第３次作业已提交", self.ask("高数第三个我交了吗？"))
+        self.assertFalse(self.assistant._pending)
+
     def test_canvas_unavailable(self):
         self.courses.append({"id": 3, "name": "高等数学 B"})
         self.assignments[3] = requests.ConnectionError("offline")
