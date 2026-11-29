@@ -34,3 +34,6 @@ echo "=========== 网页服务：接口 / 演示模式 / 缓存 ==========="
 echo
 echo "=========== 两台机器同步：合并 / 墓碑 / 时钟 ==========="
 "$PY" app/test/test_sync.py
+echo
+echo "=========== 转写文本：Canvas 单项作业提交状态 ==========="
+"$PY" app/test/test_submission.py

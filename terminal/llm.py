@@ -32,8 +32,9 @@ SYSTEM = """你是一个把中文口语转成查询参数的解析器，只输�
 输入来自语音识别，可能有同音错字，按语义理解，别因为错字就判成听不懂。
 例如"可"多半是"课"、"日成"是"日程"、"没叫"是"没交"、"奶龙/哪种/那楼"是同一个唤醒词。
 
-intent 只有三个：
+intent 只有四个：
 - query    想查东西（作业、日程、课、安排、考试……）
+- submission_status   想确认某一项 Canvas 作业是否已经提交。问有哪些作业没交仍用 query。
 - adjust   想改数据（改时间、删一条、隐藏、撤销删除）
 - unknown  听不懂、或者不是来查数据的（打招呼、问天气、闲聊）
 
@@ -51,7 +52,8 @@ action 只有 intent=adjust 时才有值，否则空：
 - "delete"      删掉 / 去掉 / 隐藏某一条
 - "restore"     撤销 / 恢复刚才删掉的那条
 - "reschedule"  改时间（推迟、提前、挪到几点）。**不要用 "update"**，一律用 reschedule
-title_kw  要动的那条的关键词（标题或课程名，如"高数""学生会"），没提就空
+title_kw  submission_status 时填作业名或序号，如"第三次作业"，不带课程名和"我交了吗"；
+          adjust 时填要动的那条的标题或课程关键词；没提就空
 ordinal   用户说"第几条"时给数字 1-9（"第一条"→1），否则 0
 start_time / end_time  改到几点，24 小时制 "HH:MM"（"下午两点"→"14:00"），没说就空
 
@@ -66,6 +68,7 @@ __DAYS__
 用户"明天有啥要交的" → {"intent":"query","kind":"deadline","range":"tomorrow","start_date":"","end_date":"","course":"","action":"","title_kw":"","ordinal":0,"start_time":"","end_time":""}
 用户"这周有什么安排" → {"intent":"query","kind":"","range":"7d","start_date":"","end_date":"","course":"","action":"","title_kw":"","ordinal":0,"start_time":"","end_time":""}
 用户"高数有什么作业" → {"intent":"query","kind":"deadline","range":"all","start_date":"","end_date":"","course":"高数","action":"","title_kw":"","ordinal":0,"start_time":"","end_time":""}
+用户"高数第三次作业我叫了吗" → {"intent":"submission_status","kind":"deadline","range":"","start_date":"","end_date":"","course":"高数","action":"","title_kw":"第三次作业","ordinal":0,"start_time":"","end_time":""}
 用户"下周三有什么" → {"intent":"query","kind":"","range":"custom","start_date":"__NEXTWED__","end_date":"__NEXTWED__","course":"","action":"","title_kw":"","ordinal":0,"start_time":"","end_time":""}
 用户"删掉明天的高数" → {"intent":"adjust","kind":"日程","range":"tomorrow","start_date":"","end_date":"","course":"","action":"delete","title_kw":"高数","ordinal":0,"start_time":"","end_time":""}
 用户"撤销" → {"intent":"adjust","kind":"","range":"","start_date":"","end_date":"","course":"","action":"restore","title_kw":"","ordinal":0,"start_time":"","end_time":""}
@@ -193,7 +196,7 @@ def _ordinal(v):
 def _clean(d):
     """把模型输出收进电脑端认识的取值，非法值一律降级。"""
     intent = str(d.get("intent") or "unknown").strip().lower()
-    if intent not in ("query", "adjust", "unknown"):
+    if intent not in ("query", "submission_status", "adjust", "unknown"):
         intent = "unknown"
     kind = str(d.get("kind") or "").strip()
     if kind not in _KINDS:
@@ -213,6 +216,7 @@ def _clean(d):
     if action == "update":              # 模型爱自己发明这个；语义就是改期
         action = "reschedule"
 
+    title = str(d.get("title_kw") or "").strip()
     return {
         "intent": intent,
         "kind": kind,
@@ -221,7 +225,7 @@ def _clean(d):
         "end_date": end if rng == "custom" else "",
         "course": str(d.get("course") or "").strip(),
         "action": action,
-        "title_kw": str(d.get("title_kw") or "").strip()[:20],
+        "title_kw": title if intent == "submission_status" else title[:20],
         "ordinal": _ordinal(d.get("ordinal")),
         "start_time": _time_ok(d.get("start_time")),
         "end_time": _time_ok(d.get("end_time")),

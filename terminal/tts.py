@@ -18,10 +18,7 @@ import re
 import wave
 from datetime import date, datetime
 
-import numpy as np
-
 import config
-from audio import play
 
 # 分句用的标点：只影响停顿，不参与匹配
 PUNCT = "，。！？；：、,.!?;:…"
@@ -46,6 +43,11 @@ TEMPLATES = {
     "auth":           "电脑那边说密钥不对，检查一下配置。",
     "config":         "还没配置模型密钥，先把配置填好。",
     "llm":            "模型那边没响应，等会儿再问我一次。",
+    "submission.details":     "请把课程名和作业名一起告诉我。",
+    "submission.not_found":   "在课程平台里没找到{course}的{title}。",
+    "submission.unknown":     "暂时无法确认{title}的提交状态。",
+    "submission.submitted":   "{title}已提交。",
+    "submission.unsubmitted": "{title}未提交。",
 
     # ---- 条目改 / 删 / 隐藏（2026-11 电脑端新增接口）----
     # 删和隐藏都要确认：单轮改多轮，先复述「是这一条吗」，收到「对」才写。
@@ -196,6 +198,8 @@ def _trim(a):
     SAPI 这类引擎写出的每个片段前后都带近半秒空白（实测单字 wav 就有 1.06 秒），
     逐字拼起来会一顿一顿的。切在加载处，对所有引擎都有效，奶龙素材同样受益。
     """
+    import numpy as np
+
     loud = np.flatnonzero(np.abs(a) > 300)          # int16 尺度，约 1% 满量程
     if loud.size == 0:
         return a
@@ -205,6 +209,8 @@ def _trim(a):
 
 def _load(name):
     """按文件名（= 它读的文字）取 wav；不存在返回 None，格式不对直接报错。"""
+    import numpy as np
+
     if name not in _CACHE:
         _CACHE[name] = None
         p = config.VOICE_DIR / f"{name}.wav"
@@ -232,6 +238,8 @@ def play_ack():
     所以单独用 _ack.wav 放：把角色自己说的那句"我是奶龙"截下来当应答，
     比合成的"我在"有辨识度得多。
     """
+    from audio import play
+
     clip = _load("_ack")
     if clip is None:
         return False
@@ -275,6 +283,9 @@ def speak(text):
     if config.SYSTEM_TTS:            # 临时兜底，正式素材到位后不用它
         print("[tts] 系统语音（临时）")
         return _system_say(text)
+
+    import numpy as np
+    from audio import play
 
     flat, pause = _flatten(text)
     if not flat:

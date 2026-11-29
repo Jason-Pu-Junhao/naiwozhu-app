@@ -37,9 +37,7 @@ if "--system-tts" in _args:
     config.SYSTEM_TTS = True
 
 import backend                                                    # noqa: E402
-from audio import beep, play                                      # noqa: E402  （要在改完 config 之后导入）
 from llm import ConfigError, LLMError, parse                          # noqa: E402
-import stt                                                        # noqa: E402
 import tts                                                        # noqa: E402
 from tts import TEMPLATES, cn_int, cn_text, human_time, render, speak  # noqa: E402
 
@@ -116,6 +114,8 @@ def handle(text):
 
     if cmd["intent"] == "adjust":       # 删 / 隐藏 / 恢复 / 改期
         return _adjust(cmd)
+    if cmd["intent"] == "submission_status":
+        return _query_submission(cmd)
     if cmd["intent"] != "query":        # 听不懂 / 闲聊：用固定话术，不让模型自由发挥
         return say("unknown")
 
@@ -158,6 +158,49 @@ def _note_if_calendar(kind, first):
     if kind == "deadline" or (first is not None and first.get("kind") == "deadline"):
         return ""
     return stale_note()
+
+
+def _say_submission(status, title):
+    if status not in ("submitted", "unsubmitted"):
+        status = "unknown"
+    say(f"submission.{status}", title=title)
+
+
+def _query_submission(cmd):
+    course, title = cmd["course"], cmd["title_kw"]
+    if not (course and title):
+        return say("submission.details")
+    try:
+        result = backend.assignment_status(course, title)
+    except backend.AuthError:
+        raise
+    except backend.BackendError:
+        return _say_submission("unknown", title)
+
+    status = result["status"]
+    if status == "not_found":
+        return say("submission.not_found", course=course, title=title)
+    if status != "ambiguous":
+        assignment = result.get("assignment") or {}
+        return _say_submission(status, assignment.get("title") or title)
+
+    candidates = result["candidates"]
+    descriptions = []
+    for item in candidates:
+        desc = f"{item['course']}，{item['title']}"
+        if item.get("due_at"):
+            desc += f"，{human_time(item['due_at'])}截止"
+        descriptions.append(desc)
+    say("confirm.pick", n=cn_int(len(candidates), liang=True))
+    for i, (item, desc) in enumerate(zip(candidates, descriptions), 1):
+        if descriptions.count(desc) > 1:
+            desc += f"，作业编号{item['id']}"
+        say(f"第{cn_int(i)}条，{desc}。")
+    _pending.update(step="submission_pick", items=candidates, at=time.monotonic())
+    reply = _listen_reply()
+    if reply:
+        print("[我]", reply)
+        _consume_pending(reply)
 
 
 # ---------------------------------------------------------------- 改 / 删 / 隐藏
@@ -286,6 +329,8 @@ def _listen_reply(sec=6):
     """问完确认后直接听一句（不必再喊唤醒词）。只在语音模式下有用。"""
     if TEXT_MODE:
         return ""
+    import stt
+
     try:
         return (stt.capture(ack=None, sec=sec) or "").strip()
     except Exception as e:              # 拔麦之类：当作没回答
@@ -322,6 +367,22 @@ def _consume_pending(text):
         _pending.clear()
         say("cancelled")
         return True
+
+    if step == "submission_pick":
+        choice = re.fullmatch(r"(?:选\s*)?(?:第\s*)?([0-9一二两三四五六七八九十]+)"
+                              r"\s*(?:条|个|项)?[。！!，,]?", text)
+        if choice or _is_yes(text):
+            idx = _num(choice[1]) if choice else None
+            if idx and 1 <= idx <= len(items):
+                item = items[idx - 1]
+                _pending.clear()
+                _say_submission(item["status"], item["title"])
+            else:
+                _pending["at"] = time.monotonic()
+                say("ask.pick")
+            return True
+        _pending.clear()
+        return False
 
     if step == "pick":
         idx = _ordinal_of(text, len(items))
@@ -609,6 +670,8 @@ def turn(text=None):
             except EOFError:               # 管道喂输入时读到头了，当作退出，别原地打转
                 raise KeyboardInterrupt
         else:
+            import stt
+
             # 等唤醒的这段时间是空闲的，提醒线程可以插话；一开口就开始忙
             ring = stt.wait_for_wake()          # 听到唤醒词就把预录音频带回来
             _busy = True
@@ -649,6 +712,8 @@ def _respond(text):
 def check():
     """自检：设备 → 试说一句 → 试唤醒词 → 喇叭。不联网、不调大模型。"""
     import sounddevice as sd
+    import stt
+    from audio import beep, play
 
     config.STT_ECHO = True                     # 自检时无论如何都显示它听成了什么
     print("=== 输入输出设备 ===")
@@ -702,7 +767,11 @@ def check():
 def main():
     say_text = _args[_args.index("--say") + 1] if "--say" in _args else None
 
-    asr = stt.engine_label()
+    asr = "跳过"
+    if not TEXT_MODE and "--remind" not in _args:
+        import stt
+
+        asr = stt.engine_label()
     print(f"[assistant] 模式={'文字' if TEXT_MODE else '语音'} "
           f"降噪={'开' if config.DENOISE else '关'} "
           f"发声={'系统语音' if config.SYSTEM_TTS else ('关' if NO_TTS else '奶龙素材')} "
