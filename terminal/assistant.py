@@ -363,15 +363,15 @@ def _consume_pending(text):
     items = list(_pending.get("items") or [])
     change = _pending.get("change")
 
-    if _is_no(text):
-        _pending.clear()
-        say("cancelled")
-        return True
-
     if step == "submission_pick":
-        choice = re.fullmatch(r"(?:选\s*)?(?:第\s*)?([0-9一二两三四五六七八九十]+)"
-                              r"\s*(?:条|个|项)?[。！!，,]?", text)
-        if choice or _is_yes(text):
+        reply = text.rstrip("。！？!?，,").rstrip()
+        if reply in ("不", "不对", "不是", "不要", "不用", "不用了", "取消", "算了"):
+            _pending.clear()
+            say("submission.cancelled")
+            return True
+        choice = re.fullmatch(r"(?:(?:我|就)?选\s*)?(?:第\s*)?([0-9一二两三四五六七八九十]+)"
+                              r"\s*(?:条|个|项)?\s*吧?", reply)
+        if choice or reply in ("对", "是", "好", "好的", "嗯", "确认", "可以"):
             idx = _num(choice[1]) if choice else None
             if idx and 1 <= idx <= len(items):
                 item = items[idx - 1]
@@ -383,6 +383,11 @@ def _consume_pending(text):
             return True
         _pending.clear()
         return False
+
+    if _is_no(text):
+        _pending.clear()
+        say("cancelled")
+        return True
 
     if step == "pick":
         idx = _ordinal_of(text, len(items))

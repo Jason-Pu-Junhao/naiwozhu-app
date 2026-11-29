@@ -126,6 +126,26 @@ class SubmissionTest(unittest.TestCase):
         self.assertEqual(self.backend_calls, [STATUS_PATH])
         self.model.assert_called_once()
 
+    def test_new_question_while_choosing_is_not_cancelled(self):
+        self.assignments[1] = [ASSIGNMENT, dict(ASSIGNMENT, id=4)]
+        self.assertIn("找到两条", self.ask())
+        self.model.return_value = '{"intent":"query","kind":"deadline","range":"all"}'
+        self.server.store.set_demo(True)
+        self.addCleanup(self.server.store.set_demo, False)
+        self.assertIn("你有四个作业没交", self.ask("那还有哪些作业没交？不是高数的也算。"))
+        self.assertEqual(self.backend_calls, [STATUS_PATH, "/api/query"])
+
+    def test_choose_and_cancel_with_conversational_replies(self):
+        self.assignments[1] = [
+            dict(ASSIGNMENT, submission={"workflow_state": "unsubmitted"}),
+            dict(ASSIGNMENT, id=4, submission={"workflow_state": "submitted"}),
+        ]
+        self.assertIn("找到两条", self.ask())
+        self.assertIn("已提交", self.ask("我选第二条吧。"))
+        self.assertIn("找到两条", self.ask())
+        self.assertIn("取消", self.ask("不用了。"))
+        self.assertEqual(self.backend_calls, [STATUS_PATH, STATUS_PATH])
+
     def test_short_ordinal_does_not_match_a_longer_number(self):
         self.model.return_value = '{"intent":"submission_status","course":"高数","title_kw":"第三"}'
         self.assignments[1] = [

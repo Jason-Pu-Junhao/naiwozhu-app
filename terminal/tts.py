@@ -43,6 +43,7 @@ TEMPLATES = {
     "auth":           "电脑那边说密钥不对，检查一下配置。",
     "config":         "还没配置模型密钥，先把配置填好。",
     "llm":            "模型那边没响应，等会儿再问我一次。",
+    "submission.cancelled":   "已取消这次作业选择。",
     "submission.details":     "请把课程名和作业名一起告诉我。",
     "submission.not_found":   "在课程平台里没找到{course}的{title}。",
     "submission.unknown":     "暂时无法确认{title}的提交状态。",
