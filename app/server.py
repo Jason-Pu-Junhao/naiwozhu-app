@@ -17,19 +17,24 @@
 
 两台机器之间还有一路同步，规则都在 sync.py 里。
 """
+import base64
 import hmac
 import io
+import json
 import os
+import secrets
+import subprocess
 import sys
 import threading
 import time
 import webbrowser
 import zipfile
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from flask import Flask, jsonify, request, send_file, send_from_directory
+from flask import Flask, Response, jsonify, request, send_file, send_from_directory
 from requests.exceptions import RequestException, Timeout
 
 import config
@@ -796,6 +801,171 @@ def api_sync_settings():
         "has_key": bool((fresh.get("access_key") or "").strip()),
         "access_key": changed.get("access_key"),
     })
+
+
+# 网页每轮使用独立终端进程。对话状态只在服务端保存，确认令牌只可使用一次。
+_voice_lock = threading.Lock()
+_voice_workers = threading.BoundedSemaphore(4)
+_voice_sessions = {}
+
+
+@app.route("/api/voice/settings", methods=["GET", "POST"])
+def api_voice_settings():
+    if request.method == "POST":
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify(ok=False, error="请发送 JSON 配置。"), 400
+        changes = {}
+        for name, value in body.items():
+            if (name not in config.VOICE_FIELDS or not isinstance(value, str)
+                    or len(value) > 2048 or any(ord(char) < 32 for char in value)):
+                return jsonify(ok=False, error="语音助手配置格式有误。"), 400
+            if value.strip():
+                changes[name] = value.strip()
+        current = config.voice_settings()
+        old_provider = current["CLOUD_ASR_PROVIDER"] or "baidu"
+        provider = changes.get("CLOUD_ASR_PROVIDER", old_provider)
+        if "CLOUD_ASR_PROVIDER" in changes and provider not in ("baidu", "openai"):
+            return jsonify(ok=False, error="请选择百度或 OpenAI 兼容 ASR。"), 400
+        if provider != old_provider:
+            if not changes.get("CLOUD_ASR_KEY") or (provider == "baidu" and not changes.get("CLOUD_ASR_SECRET")):
+                return jsonify(ok=False, error="切换 ASR 供应商时，请填写该供应商的密钥。"), 400
+        for field, key, label in (("LLM_BASE_URL", "LLM_API_KEY", "LLM"),
+                                  ("CLOUD_ASR_BASE", "CLOUD_ASR_KEY", "ASR")):
+            url = changes.get(field)
+            if not url:
+                continue
+            try:
+                target = urlsplit(url)
+                valid = (target.scheme == "https" and target.hostname and not target.username
+                         and not target.password and not target.query and not target.fragment
+                         and not any(char.isspace() or char == "\\" for char in url))
+            except ValueError:
+                valid = False
+            if not valid:
+                return jsonify(ok=False, error=f"{label} API 地址必须是 HTTPS API 基础地址。"), 400
+            changes[field] = url.rstrip("/")
+            if changes[field] != current[field].rstrip("/") and not changes.get(key):
+                return jsonify(ok=False, error=f"更换 {label} API 地址时，请同时填写对应的 API Key。"), 400
+        if changes:
+            config.save_voice_settings(changes)
+    settings = config.voice_settings()
+    return jsonify(ok=True,
+                   fields={name: value for name, value in settings.items()
+                           if name not in config.VOICE_SECRETS},
+                   llm_key_set=bool(settings["LLM_API_KEY"]),
+                   tts_key_set=bool(settings["MINIMAX_API_KEY"]),
+                   asr_key_set=bool(settings["CLOUD_ASR_KEY"]),
+                   asr_secret_set=bool(settings["CLOUD_ASR_SECRET"]),
+                   asr_ready=bool(settings["CLOUD_ASR_KEY"] and
+                                  (settings["CLOUD_ASR_PROVIDER"] == "openai" or
+                                   settings["CLOUD_ASR_SECRET"])))
+
+
+def _run_voice(payload, *, timeout):
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(BIND["host"], BIND["host"])
+    if ":" in host:
+        host = f"[{host}]"
+    env = dict(os.environ, BACKEND_URL=f"http://{host}:{BIND['port']}",
+               BACKEND_TOKEN=(config.load().get("access_key") or ""), PYTHONIOENCODING="utf-8")
+    env.update({name: value for name, value in config.voice_settings().items() if value})
+    return subprocess.run(
+        [sys.executable, os.path.join(ROOT, "terminal", "web_turn.py"), "--text", "--no-tts"],
+        input=json.dumps(payload).encode("utf-8"), env=env, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, timeout=timeout, check=True,
+    )
+
+
+@app.post("/api/voice/asr")
+def api_voice_asr():
+    max_bytes = 15 * 16000 * 2
+    if request.mimetype != "application/octet-stream":
+        return jsonify(ok=False, error="录音格式应为 16 kHz 单声道 PCM。"), 415
+    if request.content_length is not None and request.content_length > max_bytes:
+        return jsonify(ok=False, error="录音最多 15 秒。"), 413
+    pcm = request.stream.read(max_bytes + 1)
+    if not pcm or len(pcm) % 2 or len(pcm) > max_bytes:
+        return jsonify(ok=False, error="录音为空、格式有误或超过 15 秒。"), 400
+    if not _voice_workers.acquire(blocking=False):
+        return jsonify(ok=False, error="助手正在忙，请稍后重试。"), 503
+    try:
+        run = _run_voice({"operation": "asr", "pcm": base64.b64encode(pcm).decode("ascii")},
+                         timeout=55)
+        result = json.loads(run.stdout)
+        if not result["configured"]:
+            return jsonify(ok=False, error="请先配置云端 ASR 密钥。"), 409
+        if not result["text"]:
+            return jsonify(ok=False, error="云端 ASR 未返回文字，请检查配置或重录。"), 502
+        return jsonify(ok=True, text=result["text"])
+    except subprocess.TimeoutExpired:
+        return jsonify(ok=False, error="云端 ASR 超时，请重试。"), 504
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError):
+        return jsonify(ok=False, error="云端 ASR 暂时不可用。"), 502
+    finally:
+        _voice_workers.release()
+
+
+@app.post("/api/voice/tts")
+def api_voice_tts():
+    body = request.get_json(silent=True)
+    text = body.get("text") if isinstance(body, dict) else None
+    if not isinstance(text, str) or not text.strip() or len(text) > 5000:
+        return jsonify(ok=False, error="朗读文字须为 1 至 5000 字。"), 400
+    if not _voice_workers.acquire(blocking=False):
+        return jsonify(ok=False, error="助手正在忙，请稍后重试。"), 503
+    try:
+        run = _run_voice({"operation": "tts", "text": text.strip()}, timeout=30)
+        return Response(run.stdout, mimetype="audio/wav", headers={"Cache-Control": "no-store"})
+    except subprocess.TimeoutExpired:
+        return jsonify(ok=False, error="MiniMax 朗读超时。"), 504
+    except (OSError, subprocess.CalledProcessError):
+        return jsonify(ok=False, error="MiniMax 朗读失败，请检查密钥、模型和音色。"), 502
+    finally:
+        _voice_workers.release()
+
+
+@app.post("/api/voice")
+def api_voice():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(ok=False, error="请发送 JSON 对话内容。"), 400
+    text = body.get("text")
+    token = body.get("turn")
+    if (not isinstance(text, str) or not text.strip() or len(text) > 500
+            or (token is not None and (not isinstance(token, str) or len(token) > 64))):
+        return jsonify(ok=False, error="请输入 1 至 500 字。"), 400
+
+    if not _voice_workers.acquire(blocking=False):
+        return jsonify(ok=False, error="助手正在忙，请稍后重试。"), 503
+    try:
+        now = time.monotonic()
+        with _voice_lock:
+            for key, (expires, _) in list(_voice_sessions.items()):
+                if expires <= now:
+                    del _voice_sessions[key]
+            state = _voice_sessions.pop(token, None)
+        if token and state is None:
+            return jsonify(ok=False, error="上一轮会话已结束，请重新说出完整指令。"), 409
+
+        run = _run_voice({"text": text.strip(), "state": state[1] if state else {}}, timeout=75)
+        result = json.loads(run.stdout)
+        next_state = result["state"]
+        next_token = None
+        if any(next_state.values()):
+            next_token = secrets.token_urlsafe(24)
+            with _voice_lock:
+                if len(_voice_sessions) >= 128:
+                    _voice_sessions.pop(next(iter(_voice_sessions)))
+                _voice_sessions[next_token] = (time.monotonic() + 300, next_state)
+        return jsonify(ok=True, replies=result["replies"], turn=next_token,
+                       step=next_state["pending"].get("step"), tts=result["tts"])
+    except subprocess.TimeoutExpired:
+        return jsonify(ok=False, error="助手处理超时，请先查看列表，再决定是否重试。"), 504
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError):
+        app.logger.warning("网页语音助手处理失败")
+        return jsonify(ok=False, error="语音助手暂时不可用。"), 502
+    finally:
+        _voice_workers.release()
 
 
 # ---------------------------------------------------------------- 查询

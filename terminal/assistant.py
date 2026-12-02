@@ -23,6 +23,8 @@ import re
 import sys
 import threading
 import time
+from collections import deque
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 
 import config
@@ -59,6 +61,8 @@ _age = {"at": 0.0, "hours": None}
 PENDING_TIMEOUT = 15
 _pending = {}
 _last_write = {}          # {"id": 改/删掉的那条, "extra": 改期时新增的那条}，供「撤销」
+_history = deque(maxlen=10)
+_current_turn = ContextVar("current_turn", default=None)
 _busy = False             # 正在听 / 正在说：提醒线程要避开
 _spoken = set()           # 已念过的早晚总览
 _soon_spoken = {}        # 提前提醒 ID -> 开始时间戳
@@ -97,6 +101,13 @@ def stale_note():
 def say(key_or_text, *, fallback_missing=False, **slots):
     """按模板说话；传进来的不是模板名时当作成品文本直接说。"""
     msg = render(TEMPLATES[key_or_text], **slots) if key_or_text in TEMPLATES else key_or_text
+    current = _current_turn.get()
+    if current is not None:
+        current["replies"].append(msg)
+    _emit_reply(msg, fallback_missing=fallback_missing)
+
+
+def _emit_reply(msg, *, fallback_missing=False):
     print("[奶龙]", msg)
     if not NO_TTS:
         if fallback_missing:
@@ -113,7 +124,7 @@ def handle(text):
     if _consume_pending(text):
         return
 
-    cmd = parse(text)
+    cmd = parse(text, history=_history)
     if config.DEBUG:                    # 调试时把 LLM 抽出来的 JSON 亮出来
         print("[llm] 意图:", cmd)
 
@@ -134,6 +145,9 @@ def handle(text):
 
     items = res.get("items") or []
     kind = cmd["kind"]
+    current = _current_turn.get()
+    if current is not None:
+        current["query"] = {key: cmd[key] for key in ("kind", "range", "start_date", "end_date", "course")}
     canvas_note = _canvas_note(res)
     if canvas_note:
         say(canvas_note, fallback_missing=True)
@@ -145,7 +159,11 @@ def handle(text):
             return
         return say(render(TEMPLATES["none"], what=KIND_LABEL[kind]) + _note_if_calendar(kind, None))
 
-    # 语音里不念整张表，只报数量 + 最急的一条，用户要细节会再问
+    if cmd.get("details"):
+        lines = [_query_detail(item) for item in items]
+        return say("。\n".join(lines) + "。" + _note_if_calendar(kind, items[0]))
+
+    # 简报只念数量和最近一条，追问时再读详情
     first = items[0]
     count = cn_int(int(res.get("count") or len(items)), liang=True)
     # 数量句跟着"问的是哪一类"走：问的就是两类时不能笼统说成"作业没交"
@@ -161,6 +179,25 @@ def handle(text):
         msg += render(TEMPLATES[key], title=first["title"],
                       when=human_time(first.get("start_at")), location=loc)
     return say(msg + _note_if_calendar(kind, first))
+
+
+def _query_detail(item):
+    title = item["title"]
+    if item.get("kind") == "deadline":
+        due = human_time(item.get("due_at"))
+        return f"{title}，{due}截止" if due else f"{title}，截止时间未记录"
+    start = human_time(item.get("start_at"))
+    end = human_time(item.get("end_at"))
+    msg = f"{title}，{start}开始" if start else f"{title}，开始时间未记录"
+    if end:
+        msg += f"，{end}结束"
+    duration = _duration(item)
+    if duration and duration.total_seconds() >= 60:
+        hours, minutes = divmod(int(duration.total_seconds()) // 60, 60)
+        parts = (f"{cn_int(hours, liang=True)}小时" if hours else "")
+        parts += f"{cn_int(minutes)}分钟" if minutes else ""
+        msg += f"，共{parts}"
+    return msg
 
 
 def _canvas_note(result):
@@ -741,9 +778,15 @@ def turn(text=None):
     if not text:
         return say("not_heard")
     _busy = True                               # 处理 + 播报期间不许插提醒
+    current = {"text": text[:500], "replies": []}
+    token = _current_turn.set(current)
     try:
         _respond(text)
     finally:
+        _current_turn.reset(token)
+        if current["replies"]:
+            current["replies"] = "\n".join(current["replies"])[:2000]
+            _history.append(current)
         _busy = False
 
 

@@ -10,6 +10,8 @@
 import json
 import os
 import secrets
+import tempfile
+import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 配置文件的位置。默认就在 app/ 下；设 NAIWOZHU_CONFIG 可以换一个，
@@ -57,15 +59,42 @@ def _read_file():
         return {}
 
 
-def _write_file(data):
-    """写回配置并设成仅本人可读。里面有令牌，权限不能松。"""
-    with open(LOCAL_CFG, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    try:
-        os.chmod(LOCAL_CFG, 0o600)
-    except OSError:
-        pass                                     # Windows 上 chmod 意义不大
+_write_lock = threading.Lock()
+
+
+def _update_file(changes):
+    """原子更新本机配置，保留其他设置。"""
+    with _write_lock:
+        data = _read_file()
+        data.update(changes)
+        path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=os.path.dirname(os.path.abspath(LOCAL_CFG)),
+                    delete=False) as stream:
+                path = stream.name
+                json.dump(data, stream, ensure_ascii=False, indent=2)
+            os.replace(path, LOCAL_CFG)
+        finally:
+            if path and os.path.exists(path):
+                os.unlink(path)
     return LOCAL_CFG
+
+
+VOICE_FIELDS = ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL",
+                "MINIMAX_API_KEY", "MINIMAX_MODEL", "MINIMAX_VOICE_ID",
+                "CLOUD_ASR_PROVIDER", "CLOUD_ASR_KEY", "CLOUD_ASR_SECRET",
+                "CLOUD_ASR_BASE", "CLOUD_ASR_MODEL")
+VOICE_SECRETS = {"LLM_API_KEY", "MINIMAX_API_KEY", "CLOUD_ASR_KEY", "CLOUD_ASR_SECRET"}
+
+
+def voice_settings():
+    data = _read_file()
+    return {name: str(data.get(name) or os.environ.get(name, "")) for name in VOICE_FIELDS}
+
+
+def save_voice_settings(changes):
+    _update_file(changes)
 
 
 def _int_or(val, default):
@@ -134,18 +163,13 @@ def load():
 
 def save_token(token, base=DEFAULT_BASE):
     """把令牌写进 config.local.json（权限设为仅本人可读）。"""
-    data = _read_file()
-    data["base_url"] = base
-    data["canvas_token"] = token
-    return _write_file(data)
+    return _update_file({"base_url": base, "canvas_token": token})
 
 
 def save_access_key(value=None):
     """存访问口令；不给就生成一个新的，返回最终用的那一个。"""
-    data = _read_file()
     key = (value or "").strip() or secrets.token_urlsafe(24)
-    data["access_key"] = key
-    _write_file(data)
+    _update_file({"access_key": key})
     return key
 
 
@@ -155,14 +179,12 @@ def ensure_access_key():
 
 
 def save_peer(peer):
-    data = _read_file()
-    data["sync_peer"] = (peer or "").strip()
-    _write_file(data)
-    return data["sync_peer"]
+    peer = (peer or "").strip()
+    _update_file({"sync_peer": peer})
+    return peer
 
 
 def save_interval(seconds):
-    data = _read_file()
-    data["sync_interval"] = max(0, int(seconds))
-    _write_file(data)
-    return data["sync_interval"]
+    seconds = max(0, int(seconds))
+    _update_file({"sync_interval": seconds})
+    return seconds

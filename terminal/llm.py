@@ -39,15 +39,23 @@ intent 只有四个：
 - adjust   想改数据（改时间、删一条、隐藏、撤销删除）
 - unknown  听不懂、或者不是来查数据的（打招呼、问天气、闲聊）
 
-输出字段（12 个，缺一不可，没提到就给空串或 0）：
+输出字段（没提到就给空串、0 或 false）：
 {"intent":"", "kind":"", "range":"", "start_date":"", "end_date":"", "course":"",
- "action":"", "title_kw":"", "ordinal":0, "start_time":"", "end_time":""}
+ "action":"", "title_kw":"", "ordinal":0, "start_time":"", "end_time":"", "details":false}
 
 kind   问作业/截止/要交/没交 → "deadline"；问课/日程/安排/会议/考试/活动 → "日程"；
        两类都要问、或者没说清 → ""
 range  "all"(不限时间) / "today" / "tomorrow" / "3d"(今明后天) / "7d"(今天起一周)
        / "custom"(具体某几天，要同时填 start_date 和 end_date，含首尾)
 course 课程简称（高数、线代、程设……），没提就空
+details 只有 query 询问具体时间、几点、时长或逐项详情时填 true，普通概览填 false。
+
+只解析最后一条用户消息。历史助手消息里的 query 是此前实际查询的范围。
+当前问题用“这几门”“那几个”等指代先前结果时，沿用所指查询的种类、日期和课程筛选，
+由当前问题明确给出的条件覆盖。用户开启新话题时，按当前问题独立解析。
+例如上轮查询明天的课程，本轮问“这三门时间具体是多久”，输出 query、日程、tomorrow，
+details=true，course 留空（除非上轮筛选了具体课程）。
+只有当前用户明确要求删改或恢复时才输出 adjust。
 
 action 只有 intent=adjust 时才有值，否则空：
 - "delete"      删掉 / 去掉 / 隐藏某一条
@@ -137,27 +145,36 @@ def _post(body, allow_retry=True):
         raise LLMError("模型接口不可用", error_code(e)) from None
 
 
-def parse(text):
+def parse(text, *, history=()):
     """返回统一格式的 dict；模型输出畸形时重试一次，还不行就抛异常。"""
     try:
-        return _parse(text)
+        return _parse(text, history=history)
     except LLMError as error:
         report_cloud_error("llm", error)
         raise
 
 
-def _parse(text):
+def _parse(text, *, history=()):
     if not config.LLM_API_KEY:
         # 先说清楚是配置问题，别让 401 变成"网络不通"
         raise ConfigError(
             "没有 LLM_API_KEY：把 local_secrets.example.py 复制成 local_secrets.py 并填上，"
             "或者设环境变量 LLM_API_KEY")
+    messages = [{"role": "system", "content": _system()}]
+    for turn in history:
+        context = {"reply": turn["replies"]}
+        if "query" in turn:
+            context["query"] = turn["query"]
+        messages.extend([
+            {"role": "user", "content": turn["text"]},
+            {"role": "assistant", "content": json.dumps(context, ensure_ascii=False)},
+        ])
+    messages.append({"role": "user", "content": text})
     body = {
         "model": config.LLM_MODEL,
-        "messages": [{"role": "system", "content": _system()},
-                     {"role": "user", "content": text}],
+        "messages": messages,
         "temperature": 0,
-        "max_tokens": 300,                                # 输出字段从 6 个涨到 12 个
+        "max_tokens": 300,
         "response_format": {"type": "json_object"},   # 服务端已实测支持
     }
     content = _post(body)
@@ -245,4 +262,5 @@ def _clean(d):
         "ordinal": _ordinal(d.get("ordinal")),
         "start_time": _time_ok(d.get("start_time")),
         "end_time": _time_ok(d.get("end_time")),
+        "details": intent == "query" and d.get("details") is True,
     }

@@ -404,6 +404,47 @@
     </div>
   </div>
 
+  <div class="step">
+    <div class="step-h">
+      <span class="num">4</span>
+      <h2>语音助手 API</h2>
+    </div>
+    <form id="voiceSettingsForm" autocomplete="off">
+      <div class="fields">
+        <label>LLM API Key <input name="LLM_API_KEY" type="password" autocomplete="new-password"></label>
+        <label>LLM API 地址 <input name="LLM_BASE_URL" type="url"
+          placeholder="留空使用默认地址"></label>
+        <label>LLM 模型 <input name="LLM_MODEL" placeholder="deepseek-chat"></label>
+      </div>
+      <div class="fields">
+        <label>MiniMax TTS API Key <input name="MINIMAX_API_KEY" type="password"
+          autocomplete="new-password"></label>
+        <label>TTS 模型 <input name="MINIMAX_MODEL" placeholder="speech-2.8-hd"></label>
+        <label>TTS 音色 ID <input name="MINIMAX_VOICE_ID" placeholder="nailongDemo01"></label>
+      </div>
+      <div class="fields">
+        <label>云端 ASR 供应商
+          <select name="CLOUD_ASR_PROVIDER">
+            <option value="baidu">百度</option>
+            <option value="openai">OpenAI 兼容</option>
+          </select>
+        </label>
+        <label>ASR API Key <input name="CLOUD_ASR_KEY" type="password" autocomplete="new-password"></label>
+        <label data-asr-provider="baidu">百度 Secret Key <input name="CLOUD_ASR_SECRET"
+          type="password" autocomplete="new-password"></label>
+        <label data-asr-provider="openai">ASR API 地址 <input name="CLOUD_ASR_BASE" type="url"
+          placeholder="留空使用默认地址"></label>
+        <label data-asr-provider="openai">ASR 模型 <input name="CLOUD_ASR_MODEL"
+          placeholder="FunAudioLLM/SenseVoiceSmall"></label>
+      </div>
+      <div class="btnrow">
+        <button class="minibtn primary">保存配置</button>
+      </div>
+      <div class="tip">留空保留现有设置。密钥保存在当前设备。</div>
+      <div class="status" role="status" id="voiceSettingsStatus"></div>
+    </form>
+  </div>
+
   <div class="start">
     <button id="startBtn" disabled>进入 →</button>
     <span id="startHint">需要先导入一份交我办日历 JSON</span>
@@ -464,6 +505,23 @@
     </div>
     <div class="tip" id="mHint"></div>
   </div>
+
+  <details class="addform">
+    <summary>语音助手</summary>
+    <form id="voiceForm" class="fields">
+      <input id="voiceText" maxlength="500" aria-label="助手指令"
+             placeholder="例如：我明天有什么安排？" autocomplete="off" required>
+      <button type="button" class="ghost" id="voiceMic">说话</button>
+      <button class="primary" id="voiceSend">发送</button>
+    </form>
+    <div id="voiceHint" class="tip"></div>
+    <div id="voiceReply" class="status" role="status" style="white-space:pre-wrap" hidden></div>
+    <div class="btnrow" id="voiceConfirm" hidden>
+      <button type="button" class="minibtn" id="voiceYes">确认</button>
+      <button type="button" class="minibtn" id="voiceNo">取消</button>
+    </div>
+    <button type="button" class="minibtn" id="voiceRead" hidden>朗读回复</button>
+  </details>
 
   <div class="list" id="list"></div>
 </div>
@@ -549,6 +607,305 @@ async function api(path, opts){
   return r;
 }
 
+const voiceForm = $('#voiceForm');
+const voiceText = $('#voiceText');
+const voiceMic = $('#voiceMic');
+const voiceHint = $('#voiceHint');
+const voiceReply = $('#voiceReply');
+const voiceConfirm = $('#voiceConfirm');
+const voiceRead = $('#voiceRead');
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let voiceTurn = null;
+let voiceBusy = false;
+let voiceListening = false;
+let asrReady = false;
+let voiceRecorder;
+const canRecordVoice = !!(navigator.mediaDevices?.getUserMedia
+  && window.MediaRecorder && window.OfflineAudioContext);
+let voiceUsesMiniMax = false;
+const voiceAudio = new Audio();
+let voiceAudioUrl = '';
+let voiceAudioRequest;
+
+function stopVoiceAudio(){
+  voiceAudioRequest?.abort();
+  voiceAudio.pause();
+  if (voiceAudioUrl) {
+    voiceAudio.removeAttribute('src');
+    voiceAudio.load();
+    URL.revokeObjectURL(voiceAudioUrl);
+    voiceAudioUrl = '';
+  }
+}
+
+
+function voiceControls(){
+  $('#voiceSend').disabled = voiceBusy || voiceListening;
+  const recording = voiceRecorder?.state === 'recording';
+  voiceMic.disabled = !recording && (!(asrReady && canRecordVoice || Recognition)
+    || voiceBusy || voiceListening);
+  voiceMic.textContent = recording ? '结束录音' : '说话';
+  $('#voiceYes').disabled = voiceBusy || voiceListening;
+  $('#voiceNo').disabled = voiceBusy || voiceListening;
+}
+
+function updateVoiceHint(){
+  if (asrReady && canRecordVoice) {
+    voiceHint.textContent = '点击说话，再点击结束录音。录音将发送给配置的云端 ASR。';
+  } else if (asrReady && !window.isSecureContext) {
+    voiceHint.textContent = '云端录音需要 HTTPS 或本机地址。可输入指令，或使用浏览器支持的识别。';
+  } else {
+    voiceHint.textContent = Recognition
+      ? '浏览器可能在线识别。说完后可以检查文字，再发送。'
+      : '当前浏览器不支持语音识别，可以输入指令。';
+  }
+  voiceControls();
+}
+updateVoiceHint();
+
+async function transcribeRecording(blob){
+  const decoder = new OfflineAudioContext(1, 1, 16000);
+  const audio = await decoder.decodeAudioData(await blob.arrayBuffer());
+  const samples = Math.min(audio.length, 15 * 16000);
+  const pcm = new DataView(new ArrayBuffer(samples * 2));
+  const channels = Array.from({length: audio.numberOfChannels}, (_, i) => audio.getChannelData(i));
+  for (let i = 0; i < samples; i++) {
+    const value = channels.reduce((sum, channel) => sum + channel[i], 0) / channels.length;
+    pcm.setInt16(i * 2, Math.round(Math.max(-1, Math.min(1, value)) * 32767), true);
+  }
+  const response = await api('/api/voice/asr', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/octet-stream'},
+    body: pcm.buffer
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || '云端识别失败。');
+  voiceText.value = data.text;
+  voiceHint.textContent = '请检查识别结果，再点击发送。';
+}
+
+async function recordForCloud(){
+  voiceListening = true;
+  voiceControls();
+  voiceHint.textContent = '等待麦克风权限…';
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({audio: true});
+    const recorder = new MediaRecorder(stream);
+    const chunks = [];
+    let failed = false;
+    let timer;
+    recorder.ondataavailable = event => {
+      if (event.data.size) chunks.push(event.data);
+    };
+    recorder.onerror = () => { failed = true; };
+    recorder.onstop = async () => {
+      clearTimeout(timer);
+      stream.getTracks().forEach(track => track.stop());
+      voiceRecorder = null;
+      voiceControls();
+      voiceHint.textContent = '正在识别…';
+      try {
+        if (failed || !chunks.length) throw new Error('录音失败，请重试。');
+        await transcribeRecording(new Blob(chunks, {type: recorder.mimeType}));
+      } catch (e) {
+        voiceHint.textContent = e.message || '识别失败，可以重试或输入指令。';
+      } finally {
+        voiceListening = false;
+        voiceControls();
+      }
+    };
+    recorder.start();
+    voiceRecorder = recorder;
+    timer = setTimeout(() => {
+      if (recorder.state === 'recording') recorder.stop();
+    }, 12000);
+    voiceHint.textContent = '正在录音，最多 12 秒。';
+    voiceControls();
+  } catch (e) {
+    stream?.getTracks().forEach(track => track.stop());
+    voiceListening = false;
+    voiceControls();
+    voiceHint.textContent = '无法录音，请检查麦克风权限，或输入指令。';
+  }
+}
+
+voiceMic.onclick = () => {
+  if (voiceRecorder?.state === 'recording') {
+    voiceRecorder.stop();
+    voiceControls();
+    return;
+  }
+  if (voiceBusy || voiceListening) return;
+  if (asrReady && canRecordVoice) {
+    stopVoiceAudio();
+    window.speechSynthesis?.cancel();
+    recordForCloud();
+    return;
+  }
+  if (!Recognition) return;
+  try {
+    const recognition = new Recognition();
+    recognition.lang = 'zh-CN';
+    voiceListening = true;
+    voiceControls();
+    voiceHint.textContent = '正在听…';
+    recognition.onresult = event => {
+      voiceText.value = event.results[0][0].transcript;
+      voiceHint.textContent = '请检查识别结果，再点击发送。';
+    };
+    recognition.onerror = () => {
+      voiceHint.textContent = '语音识别失败，请检查麦克风权限，或输入指令。';
+    };
+    recognition.onend = () => {
+      voiceListening = false;
+      voiceControls();
+      if (voiceHint.textContent === '正在听…') voiceHint.textContent = '没听清，可以重试。';
+    };
+    recognition.start();
+  } catch (e) {
+    voiceListening = false;
+    voiceControls();
+    voiceHint.textContent = '无法启动语音识别，可以输入指令。';
+  }
+};
+
+async function sendVoice(text){
+  if (!text || voiceBusy || voiceListening) return;
+  voiceBusy = true;
+  stopVoiceAudio();
+  voiceControls();
+  voiceReply.hidden = false;
+  voiceReply.textContent = '正在处理…';
+  voiceRead.hidden = true;
+  voiceConfirm.hidden = true;
+  try {
+    const response = await api('/api/voice', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text, turn: voiceTurn})
+    });
+    const data = await response.json();
+    if (response.status !== 503) voiceTurn = data.turn || null;
+    if (!response.ok) throw new Error(data.error || '请求失败');
+    voiceText.value = '';
+    voiceReply.textContent = data.replies.join('\n');
+    voiceUsesMiniMax = data.tts;
+    voiceRead.disabled = false;
+    voiceRead.hidden = !voiceReply.textContent || !(voiceUsesMiniMax || window.speechSynthesis);
+    voiceConfirm.hidden = data.step !== 'confirm';
+    if (!data.step) loadList();
+  } catch (err) {
+    voiceReply.textContent = err instanceof SyntaxError ? '助手暂时不可用。' : err.message;
+  } finally {
+    voiceBusy = false;
+    voiceControls();
+  }
+}
+
+voiceForm.onsubmit = event => {
+  event.preventDefault();
+  sendVoice(voiceText.value.trim());
+};
+$('#voiceYes').onclick = () => sendVoice('对');
+$('#voiceNo').onclick = () => sendVoice('取消');
+voiceRead.onclick = async () => {
+  const text = voiceReply.textContent;
+  if (!voiceUsesMiniMax) {
+    const speech = new SpeechSynthesisUtterance(text);
+    speech.lang = 'zh-CN';
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(speech);
+    return;
+  }
+  if (voiceAudioUrl) {
+    voiceAudio.currentTime = 0;
+    await voiceAudio.play().catch(() => {
+      voiceHint.textContent = '无法播放回复，请重试。';
+    });
+    return;
+  }
+  const controller = new AbortController();
+  voiceAudioRequest = controller;
+  voiceRead.disabled = true;
+  try {
+    const r = await api('/api/voice/tts', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text}),
+      signal: controller.signal
+    });
+    if (!r.ok) throw new Error((await r.json()).error || '朗读失败。');
+    const audio = await r.blob();
+    if (controller.signal.aborted) return;
+    voiceAudioUrl = URL.createObjectURL(audio);
+    voiceAudio.src = voiceAudioUrl;
+    await voiceAudio.play();
+  } catch (e) {
+    if (!controller.signal.aborted) voiceHint.textContent = e.message || '朗读失败。';
+  } finally {
+    if (voiceAudioRequest === controller) voiceRead.disabled = false;
+  }
+};
+
+const voiceSettings = $('#voiceSettingsForm');
+const voiceSettingsStatus = $('#voiceSettingsStatus');
+
+function showAsrFields(){
+  const provider = voiceSettings.elements.CLOUD_ASR_PROVIDER.value;
+  for (const field of voiceSettings.querySelectorAll('[data-asr-provider]')) {
+    field.hidden = field.dataset.asrProvider !== provider;
+    field.querySelector('input').disabled = field.hidden;
+  }
+}
+voiceSettings.elements.CLOUD_ASR_PROVIDER.onchange = showAsrFields;
+
+function fillVoiceSettings(data){
+  for (const [name, value] of Object.entries(data.fields)) {
+    voiceSettings.elements.namedItem(name).value = value;
+  }
+  voiceSettings.elements.LLM_API_KEY.placeholder = data.llm_key_set ? '已配置' : '填写密钥';
+  voiceSettings.elements.MINIMAX_API_KEY.placeholder = data.tts_key_set ? '已配置' : '填写密钥';
+  voiceSettings.elements.CLOUD_ASR_PROVIDER.value = data.fields.CLOUD_ASR_PROVIDER || 'baidu';
+  voiceSettings.elements.CLOUD_ASR_KEY.placeholder = data.asr_key_set ? '已配置' : '填写密钥';
+  voiceSettings.elements.CLOUD_ASR_SECRET.placeholder = data.asr_secret_set ? '已配置' : '填写密钥';
+  asrReady = data.asr_ready;
+  showAsrFields();
+  if (!voiceListening) updateVoiceHint();
+}
+
+async function loadVoiceSettings(){
+  try {
+    const r = await api('/api/voice/settings');
+    if (r.ok) fillVoiceSettings(await r.json());
+  } catch (e) {
+    voiceSettingsStatus.textContent = '读取语音助手配置失败。';
+  }
+}
+
+showAsrFields();
+voiceSettings.onsubmit = async event => {
+  event.preventDefault();
+  const submit = voiceSettings.querySelector('button');
+  submit.disabled = true;
+  try {
+    const r = await api('/api/voice/settings', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(Object.fromEntries(new FormData(voiceSettings)))
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || '保存失败。');
+    voiceSettings.reset();
+    fillVoiceSettings(data);
+    voiceSettingsStatus.textContent = '已保存，下次使用时生效。';
+  } catch (e) {
+    voiceSettingsStatus.textContent = e.message || '保存失败。';
+  } finally {
+    submit.disabled = false;
+  }
+};
+
 function showKeyGate(){
   const g = $('#keyGate');
   if (!g || !g.hidden) return;
@@ -623,6 +980,7 @@ function showView(name){
   $('#mainView').hidden = setup;
   $('#settingsBtn').hidden = setup;
   window.scrollTo(0, 0);
+  loadVoiceSettings();
   if (setup) {
     stopSetupWatch();
     loadStatus().then(s => {

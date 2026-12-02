@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 
 import config
+import minimax
 from tts import PUNCT, TEMPLATES, speech_text
 
 # 中文里没有"奶龙"这个音色。cartoon 标签里最接近的是 Xiaoyi（卡通女声）；
@@ -101,36 +102,14 @@ def _missing_from_last_run():
 
 
 def _minimax(text, out):
-    """用复刻好的音色合成一条（MiniMax /v1/t2a_v2，非流式）。
-
-    为什么是"离线一次性"：复刻和合成都按次计费、还依赖网络，
-    而素材是固定的 217 条。生成一次存成 wav，运行时零延迟零依赖。
-    """
-    import json
+    """用 MiniMax 合成一条固定语音素材，批量限流时等待重试。"""
     import urllib.error
-    import urllib.request
 
-    body = {
-        "model": config.MINIMAX_MODEL,
-        "text": text,
-        "stream": False,
-        "voice_setting": {"voice_id": config.MINIMAX_VOICE_ID,
-                          "speed": 1.0, "vol": 1.0, "pitch": 0},
-        # 直接要 16k 单声道 wav，正好是素材格式，省一层转码
-        "audio_setting": {"sample_rate": config.SAMPLE_RATE,
-                          "format": "wav", "channel": 1},
-        "output_format": "hex",
-    }
-    req = urllib.request.Request(
-        config.MINIMAX_HOST + "/v1/t2a_v2",
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json",
-                 "Authorization": "Bearer " + config.MINIMAX_API_KEY})
+    req = minimax.request_for(text)
     # 1002 = 触发 RPM 限流。素材是批量生成的，慢慢来就行，别把额度打爆。
     for attempt in range(5):
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                data = json.loads(r.read().decode("utf-8"))
+            data = minimax.synthesize(req, timeout=60)
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"MiniMax HTTP {e.code}: "
                                f"{e.read().decode('utf-8', 'ignore')[:120]}") from None
@@ -143,7 +122,7 @@ def _minimax(text, out):
             time.sleep(wait)
             continue
         raise RuntimeError(f"MiniMax {code}: {(data.get('base_resp') or {}).get('status_msg')}")
-    Path(out).write_bytes(bytes.fromhex(data["data"]["audio"]))
+    Path(out).write_bytes(minimax.wav_bytes(data))
 
 
 def _edge(text, out):
