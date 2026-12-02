@@ -24,8 +24,10 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import zipfile
 from datetime import datetime, timedelta
+from unittest.mock import Mock, patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))          # app/test/
 APP = os.path.dirname(HERE)                                # app/
@@ -69,6 +71,7 @@ class FakeCanvasClient:
 
     def __init__(self, base=None, token=None, verbose=False):
         self.base, self.token = base, token
+        self.s = Mock()
 
     def me(self):
         return {"name": "测试用户", "login_id": "000000"}
@@ -147,7 +150,6 @@ def main():
         check("演示条目 id 稳定", ids1 == ids2)
 
         FakeDDLService.calls = 0
-        server.reset_cache()
         code, r = q("这周有什么安排")
         check("演示模式下查询成功", code == 200 and r["ok"])
         check("★演示模式下一次 Canvas 都没打", FakeDDLService.calls == 0,
@@ -221,11 +223,14 @@ def main():
 
         print("\nCanvas 缓存")
         c.post("/api/demo", json={"on": False})     # 先关掉演示模式
-        server.reset_cache()
         FakeDDLService.calls = 0
 
+        _, empty = q("我还有哪些作业没交")
+        check("普通查询不主动拉取且能区分未初始化",
+              FakeDDLService.calls == 0 and empty["canvas_source"] == "none")
+        server.pull_canvas()  # 模拟服务启动时的后台拉取
         _, r = q("我还有哪些作业没交")
-        check("关掉演示模式后走真 Canvas", FakeDDLService.calls == 1,
+        check("启动拉取完成后，普通查询只读本机快照", FakeDDLService.calls == 1,
               f"打了 {FakeDDLService.calls} 次")
         check("拿到了假 Canvas 的数据",
               any(i["id"] == "fake-1" for i in r["items"]))
@@ -288,8 +293,9 @@ def main():
         _, r = q("这周有什么安排")
         check("重新打开演示模式后又离线了", r["cache_age"] is None)
         c.post("/api/demo", json={"on": False})
-        check("关掉演示模式会清缓存",
-              c.get("/api/status").get_json()["cache_age"] is None)
+        check("关掉演示模式会唤醒后台、保留旧快照",
+              server._canvas_wake.is_set()
+              and c.get("/api/status").get_json()["cache_age"] is not None)
 
         print("\n时间范围（下拉列表）")
         # 时间窗必须**相对"现在"**构造：写死日期过几天就跑不过了。
@@ -400,64 +406,71 @@ def main():
                     "Failed to establish a new connection")
 
         server.DDLService = BoomDDL
-        server.reset_cache()
         c.post("/api/demo", json={"on": False})
-        resp = c.post("/api/query", json={"kind": model.KIND_DEADLINE})
-        check("★Canvas 连不上时不再返回 500", resp.status_code == 200, resp.status_code)
+        resp = c.post("/api/query", json={"kind": model.KIND_DEADLINE, "refresh": True})
+        check("★Canvas 连不上时返回 200", resp.status_code == 200, resp.status_code)
         r = resp.get_json()
-        # 行为说明：Canvas 抓不到时，现在会拿"上次成功抓到的缓存"顶上，
-        # 但必须把这件事说清楚。这条断言以前是"没有任何一条来自 Canvas"——
-        # 那时候 Canvas 一点都不落盘，抓不到就真的什么都没有；加了磁盘缓存之后，
-        # "有数据、但标明是多久前的"比"什么都没有"更有用，断言跟着改成新契约。
-        check("★而是 200 + 一句警告",
-              r is not None and bool(r.get("warning")), str(r)[:100])
-        check("警告里说明是 Canvas 取不到",
-              "Canvas" in (r or {}).get("warning", ""), (r or {}).get("warning"))
-        check("★抓不到时顶上的是上次成功的缓存",
-              (r or {}).get("canvas_source") == "disk_local",
-              (r or {}).get("canvas_source"))
-        check("★并且标出缓存有多旧（秒）",
-              isinstance((r or {}).get("canvas_stale_seconds"), int),
-              (r or {}).get("canvas_stale_seconds"))
-        check("★缓存里的作业仍然列出来（不因为一次失败就消失）",
-              any(i.get("source") == model.SRC_CANVAS for i in (r.get("items") or [])),
-              [i.get("id") for i in (r.get("items") or [])])
-        check("出错不写进内存缓存",
-              c.get("/api/status").get_json()["cache_age"] is None)
-        server.DDLService = FakeDDLService
-        server.reset_cache()
+        check("★使用上次完整快照，并提示缓存年龄",
+              r["canvas_source"] == "disk_local" and "缓存" in r["warning"]
+              and isinstance(r["canvas_stale_seconds"], int))
+        check("★缓存里的作业仍然列出来",
+              any(i["source"] == model.SRC_CANVAS for i in r["items"]))
+        status = c.get("/api/status").get_json()["canvas"]
+        check("★状态接口区分最近成功和失败",
+              bool(status["last_success_at"]) and status["last_error"]["code"] == "unavailable")
 
-        print("\n抓不到之后先安静一会儿（别每次查询都重新等超时）")
-        # 树莓派连着没有出口的热点时，每问一次都重新去连 = 每问一次卡 5–25 秒。
-        # 失败之后短时间内直接用缓存回答，这是实机上能不能用的关键。
-        class CountingBoom:
+        class CountingBoom(BoomDDL):
             calls = 0
-
-            def __init__(self, client, verbose=False):
-                pass
 
             def pending(self, *a, **kw):
                 CountingBoom.calls += 1
-                raise requests.exceptions.ConnectionError("boom")
+                return super().pending(*a, **kw)
 
         server.DDLService = CountingBoom
-        server.reset_cache()
         outs = [c.post("/api/query", json={"kind": model.KIND_DEADLINE}).get_json()
                 for _ in range(3)]
-        check("★连着问三次，只去打了一次网络", CountingBoom.calls == 1,
-              CountingBoom.calls)
-        check("★另外两次照样有结果（用缓存）",
-              all(o.get("canvas_source") == "disk_local" for o in outs),
-              [o.get("canvas_source") for o in outs])
-        check("★三次都带着警告，没有假装成功",
-              all(bool(o.get("warning")) for o in outs))
-
+        check("★查询连续三次均只读快照并提示过期", CountingBoom.calls == 0
+              and all(o["warning"] and o["canvas_source"] == "disk_local" for o in outs))
         c.post("/api/query", json={"kind": model.KIND_DEADLINE, "refresh": True})
-        check("★点「刷新」会立刻重试一次（不被退让挡住）",
-              CountingBoom.calls == 2, CountingBoom.calls)
+        check("★手动刷新重试一次", CountingBoom.calls == 1, CountingBoom.calls)
 
+        class EmptyDDL(FakeDDLService):
+            def pending(self, *a, **kw):
+                return []
+
+        server.DDLService = EmptyDDL
+        r = c.post("/api/query", json={"kind": model.KIND_DEADLINE, "refresh": True}).get_json()
+        check("★成功拉到零条会覆盖旧快照，且仍然有效",
+              r["canvas_source"] == "disk_local" and not r.get("warning")
+              and server.store.canvas_snapshot()["items"] == [])
+        check("★下一次完整成功会清除错误",
+              c.get("/api/status").get_json()["canvas"]["last_error"] is None)
         server.DDLService = FakeDDLService
-        server.reset_cache()
+        server.pull_canvas()
+
+        entered, release = threading.Event(), threading.Event()
+
+        class BlockingDDL(FakeDDLService):
+            def pending(self, *a, **kw):
+                entered.set()
+                release.wait(2)
+                return super().pending(*a, **kw)
+
+        server.DDLService = BlockingDDL
+        before = FakeDDLService.calls
+        worker = threading.Thread(target=server.pull_canvas)
+        worker.start()
+        try:
+            check("后台拉取已进行", entered.wait(1))
+            r = c.post("/api/query", json={"kind": model.KIND_DEADLINE, "refresh": True})
+            check("手动刷新复用进行中的拉取并返回上次快照",
+                  r.get_json()["canvas_source"] == "disk_local"
+                  and FakeDDLService.calls == before)
+        finally:
+            release.set()
+            worker.join()
+            server.DDLService = FakeDDLService
+        check("后台和手动刷新共用一次上游请求", FakeDDLService.calls == before + 1)
 
         print("\n网页上的下拉列表和服务端是同一份选项")
         # 选项清单在 query.RANGES 里，网页上照着写了一遍。
@@ -654,7 +667,8 @@ def main():
               and "title" in server.store.add_manual.__code__.co_varnames)
 
         print("\n首次配置的判定（树莓派那种情况）")
-        os.remove(server.store.cal_path)
+        with server.store.transaction() as db:
+            db.execute("DELETE FROM state WHERE name = 'calendar'")
         s3 = c.get("/api/status").get_json()
         check("★没有交我办快照、但有令牌且有对端 → 也算配置好了",
               s3["configured"] is True, s3["configured"])
@@ -671,7 +685,6 @@ def main():
         real_load = server.config.load
         server.config.load = lambda: dict(real_load(), token="", source="测试")
         try:
-            server.reset_cache()
             r = c.post("/api/query", json={"kind": model.KIND_DEADLINE}).get_json()
             check("★本机没令牌时用磁盘缓存回答",
                   r.get("canvas_source") == "disk_local", r.get("canvas_source"))
@@ -686,13 +699,11 @@ def main():
 
             server.store.save_canvas(now, [item], fetch_ok=True,
                                      origin_device="ffffffff")
-            server.reset_cache()
             r = c.post("/api/query", json={"kind": model.KIND_DEADLINE}).get_json()
             check("★缓存来自另一台机器时标明来源",
                   r.get("canvas_source") == "disk_peer", r.get("canvas_source"))
         finally:
             server.config.load = real_load
-            server.reset_cache()
 
         print("\n只拿到一部分课程时（别把没取到的课从缓存里抹掉）")
         # 某门课取不到（403 / 网络抖一下）时，整次抓取并不是"干净的成功"。
@@ -711,10 +722,9 @@ def main():
         real_ddl = server.DDLService
         server.DDLService = PartialDDL
         try:
-            server.reset_cache()
-            r = c.post("/api/query", json={"kind": model.KIND_DEADLINE}).get_json()
-            check("部分成功也照样给出结果",
-                  "只拿到这门课的作业" in [i.get("title") for i in r.get("items") or []],
+            r = c.post("/api/query", json={"kind": model.KIND_DEADLINE, "refresh": True}).get_json()
+            check("部分成功时使用上次完整结果",
+                  "缓存里的作业" in [i.get("title") for i in r.get("items") or []],
                   [i.get("title") for i in r.get("items") or []])
             check("★并说明可能有课没取到",
                   "可能不全" in (r.get("warning") or ""), r.get("warning"))
@@ -725,7 +735,6 @@ def main():
                   [i.get("title") for i in snap.get("items") or []])
         finally:
             server.DDLService = real_ddl
-            server.reset_cache()
 
         # ---------------------------------------------------------- 条目 改/删/隐藏
         print("\n条目改 / 删 / 隐藏（/api/items、/api/item）")
@@ -881,6 +890,26 @@ def main():
         check("★多的标出来，终端好说「还有几条」",
               st1["truncated"] is True and st1["dropped"] >= 1,
               (st1["truncated"], st1["dropped"]))
+
+        r = c.get("/api/remind", query_string={"stage": "soon", "limit": 1,
+                                             "seen_soon": st1["items"][0]["remind_id"]}).get_json()
+        check("★先排除已播再截取，下一条依然能提醒",
+              r["stages"][0]["items"][0]["remind_id"] != st1["items"][0]["remind_id"])
+
+        canvas_morning = now.replace(hour=8, minute=5, second=0, microsecond=0)
+        due = make_deadline("cv-remind", "缓存中今日截止", canvas_morning + timedelta(hours=3),
+                            model.SRC_CANVAS)
+        server.store.save_canvas(canvas_morning, [due])
+        collect = server.remind_mod.collect
+        with patch.object(server.remind_mod, "collect",
+                          side_effect=lambda items, **kw: collect(items, now=canvas_morning, **kw)):
+            d = c.get("/api/remind?stage=morning").get_json()
+        check("★早间提醒包含 Canvas 磁盘快照的作业",
+              any(i["id"] == "cv-remind" for s in d["stages"] for i in s["items"]))
+        review = c.get("/api/items?trashed=1").get_json()
+        check("回收站返回可恢复条目和截止时间",
+              review["ok"] and review["count"] > 0
+              and all(i.get("expires_at") for i in review["items"]))
 
         print("\n到点提醒：预览 / 隐藏 / 演示")
         f = lambda dd: dd.strftime("%Y-%m-%d %H:%M")            # noqa: E731

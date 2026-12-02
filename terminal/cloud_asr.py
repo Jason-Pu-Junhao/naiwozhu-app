@@ -28,11 +28,11 @@ import base64
 import io
 import json
 import time
-import urllib.error
 import urllib.request
 import wave
 
 import config
+from cloud_error import CloudFailure, report_cloud_error
 
 _token = {"value": "", "expire_at": 0.0}
 _BOUNDARY = "----naiwozhuAsrBoundary"
@@ -95,7 +95,7 @@ def _baidu(pcm):
                f"&client_id={config.CLOUD_ASR_KEY}&client_secret={config.CLOUD_ASR_SECRET}")
         data = _post(url, b"", {"Content-Type": "application/json"})
         if "access_token" not in data:
-            raise RuntimeError(f"百度换 token 失败：{data.get('error_description') or data}")
+            raise CloudFailure("百度换取令牌失败", "auth")
         _token["value"] = data["access_token"]
         _token["expire_at"] = now + int(data.get("expires_in", 2592000)) - 600
 
@@ -121,7 +121,9 @@ def _baidu(pcm):
         break
     code = data.get("err_no")
     if code != 0:
-        raise RuntimeError(f"百度 {code}：{_BAIDU_ERRORS.get(code) or data.get('err_msg')}")
+        category = {3302: "auth", 3303: "unavailable", 3304: "rate_limited",
+                    3305: "rate_limited", 3307: "unavailable"}.get(code, "invalid_response")
+        raise CloudFailure(_BAIDU_ERRORS.get(code, "百度识别失败"), category)
     return "".join(data.get("result") or [])
 
 
@@ -155,11 +157,8 @@ def transcribe(pcm):
         return None
     try:
         return (fn(pcm) or "").strip() or None
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "ignore")[:120]
-        print(f"[asr] 云识别 HTTP {e.code}：{detail}")
-    except Exception as e:
-        print(f"[asr] 云识别失败：{type(e).__name__}: {e}")
+    except Exception as error:
+        report_cloud_error("asr", error)
     return None
 
 

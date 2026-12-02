@@ -210,7 +210,7 @@ def _stage(stage, ref, item_list, now, limit):
 
 
 # ---------------------------------------------------------------- 入口
-def collect(items, now=None, cfg=None, preview=False, limit=8):
+def collect(items, now=None, cfg=None, preview=False, limit=8, seen_soon=()):
     """现在该念什么。
 
     items 传 ``store.effective_items()``（已经剔掉隐藏的）；
@@ -225,11 +225,14 @@ def collect(items, now=None, cfg=None, preview=False, limit=8):
     stages = []
 
     # ---- soon：眼前的事，优先级最高，永远参与判定
+    seen_soon = set(seen_soon)
     soon_items = []
     for item in pool:
         if not _soon_ready(item, now, st):
             continue
-        soon_items.append(_entry(item, SOON, "一小时内开始", today, now))
+        entry = _entry(item, SOON, "一小时内开始", today, now)
+        if entry["remind_id"] not in seen_soon:
+            soon_items.append(entry)
     if soon_items:
         stages.append(_stage(SOON, today, soon_items, now, limit))
     elif preview:

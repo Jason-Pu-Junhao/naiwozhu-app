@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """两台设备之间的数据同步。
 
-设计只有一条主线：**三类数据各自在一个全序上取最大值。**
+设计只有一条主线：各类数据按版本合并。已清除的手动条目 ID 取并集。
 
     交我办快照   整份替换，比 exported_at
     Canvas 缓存  整份替换，比 (抓成功没, fetched_at)
-    手动条目     逐条比较，比 (updated_at, rev, device_id)
+    手动条目     逐条比较，比 (rev, updated_at, device_id)
 
 "取最大值"这件事是可交换、可结合、幂等的，所以：
 
@@ -13,8 +13,7 @@
   · 同一个包重发多少次结果都一样；
   · 谁先发起同步都不影响最终状态。
 
-合并逻辑（merge/apply_bundle）是纯函数：不碰网络、不碰文件位置，
-可以离线穷举测试。网络那一层只有 http_push 一个函数。
+merge 只处理同步包。apply_bundle 用一个事务写入本机，http_push 负责网络。
 
 包里只有数据：**Canvas 令牌、访问口令、本机文件路径永远不进去。**
 两台机器各用自己的令牌抓 Canvas，同步只用来在对方抓不到时顶上。
@@ -25,7 +24,7 @@ import requests
 
 import model
 
-SCHEMA = 1
+SCHEMA = 2
 TIMEOUT = 15
 # 两端时间差超过这么多秒就记一条警告（不去改数据，见 clock_skew_seconds）
 SKEW_LIMIT = 300
@@ -49,6 +48,12 @@ def _iso(value):
 
 # ---------------------------------------------------------------- 组包
 def build_bundle(store):
+    with store.transaction():
+        store.purge_expired_manual()
+        return _build_bundle(store)
+
+
+def _build_bundle(store):
     """把本机的数据打成一个可传输的包。
 
     只读事实层（派生字段已经被 store 剥掉了），所以包里不会有
@@ -75,7 +80,6 @@ def build_bundle(store):
     manual = [model.strip_derived(i) for i in store.manual_items(include_deleted=True)]
     manual.sort(key=lambda r: str(r.get("id")))
 
-    # 交我办条目的隐藏记录。可选段：老版本收到会忽略这个键，版本号不用动。
     hides = store.hide_items(include_deleted=True)
 
     return {
@@ -85,6 +89,7 @@ def build_bundle(store):
         "calendar": cal_out,
         "canvas": cv_out,
         "manual": manual,
+        "purged_manual_ids": store.purged_manual_ids(),
         "hides": hides,
     }
 
@@ -100,6 +105,11 @@ def validate(bundle):
         raise SyncError("同步包的 manual 字段不是列表")
     if not isinstance(bundle.get("hides") or [], list):
         raise SyncError("同步包的 hides 字段不是列表")
+    purged = bundle.get("purged_manual_ids", [])
+    if not isinstance(purged, list) or any(
+        not isinstance(rid, str) or not rid.startswith("manual-") for rid in purged
+    ):
+        raise SyncError("同步包的 purged_manual_ids 格式不合法")
     for key in ("calendar", "canvas"):
         v = bundle.get(key)
         if v is not None and not isinstance(v, dict):
@@ -178,8 +188,12 @@ def merge(local, remote):
     rmap = {str(r.get("id")): r for r in (remote.get("manual") or [])
             if isinstance(r, dict) and r.get("id") is not None}
 
-    merged = dict(lmap)
+    purged = set(local.get("purged_manual_ids", [])) | set(remote.get("purged_manual_ids", []))
+    merged = {rid: rec for rid, rec in lmap.items() if rid not in purged}
+    changes["manual"]["deleted"] += len(lmap.keys() & purged)
     for rid, rec in rmap.items():
+        if rid in purged:
+            continue
         cur = lmap.get(rid)
         if cur is None:
             merged[rid] = rec
@@ -215,6 +229,7 @@ def merge(local, remote):
         "calendar": cal,
         "canvas": cv,
         "manual": sorted(merged.values(), key=lambda r: str(r.get("id"))),
+        "purged_manual_ids": sorted(purged),
         "hides": sorted(hmerged.values(), key=lambda r: str(r.get("id"))),
     }, changes
 
@@ -227,6 +242,12 @@ def apply_bundle(store, bundle):
     本机可能刚好导入了更新的课表，不能拿旧包把它盖掉。
     """
     bundle = validate(bundle)
+    with store.transaction():
+        store.purge_expired_manual()
+        return _apply_bundle(store, bundle)
+
+
+def _apply_bundle(store, bundle):
     wrote = {"calendar": False, "canvas": False, "manual": 0, "hides": 0}
 
     cal = bundle.get("calendar")
@@ -249,7 +270,9 @@ def apply_bundle(store, bundle):
                               origin_device=cv.get("origin_device"))
             wrote["canvas"] = True
 
+    store.apply_manual_purges(bundle.get("purged_manual_ids", []))
     wrote["manual"] = store.upsert_manual_records(bundle.get("manual") or [])
+    store.purge_expired_manual()
     wrote["hides"] = store.upsert_hides(bundle.get("hides") or [])
     return wrote
 
@@ -260,10 +283,11 @@ def handle_incoming(store, bundle):
     这样一次往返双方就都拿到并集了：调用方拿到回包后再套同一个 merge。
     """
     remote = validate(bundle)
-    local = build_bundle(store)
-    merged, changes = merge(local, remote)
-    apply_bundle(store, merged)
-    return merged, changes
+    with store.transaction():
+        store.purge_expired_manual()
+        merged, changes = merge(_build_bundle(store), remote)
+        _apply_bundle(store, merged)
+        return _build_bundle(store), changes
 
 
 # ---------------------------------------------------------------- 时钟
@@ -314,8 +338,10 @@ def run_once(store, peer, key, timeout=TIMEOUT):
     """向对端同步一次，返回给人看的结果。失败抛 SyncError。"""
     local = build_bundle(store)
     remote = http_push(peer, key, local, timeout=timeout)
-    merged, changes = merge(local, remote)
-    wrote = apply_bundle(store, merged)
+    with store.transaction():
+        store.purge_expired_manual()
+        merged, changes = merge(_build_bundle(store), remote)
+        wrote = _apply_bundle(store, merged)
     return {
         "changes": changes,
         "written": wrote,

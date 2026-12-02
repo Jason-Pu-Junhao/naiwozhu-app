@@ -492,11 +492,12 @@ const state = {
   range: 'all',      // 时间下拉列表：all / today / tomorrow / 3d / 7d / custom
   kind: 'all',       // 问题下拉列表：all / 日程 / deadline
   items: [],
+  canvasUnavailable: false,
   expanded: false,
   hasData: false,    // 首次配置是否已完成
   calCount: 0,       // 交我办快照里有多少条（同步过来的也算）
   noKey: false,      // 是不是因为没带访问口令而被挡在外面
-  hiddenView: false, // 列表区现在显示的是不是「已隐藏」那几条
+  hiddenView: false, // false、hidden 或 trash
   hiddenItems: [],
 };
 let manualKind = 'deadline';
@@ -843,6 +844,7 @@ function row(it){
   // 按钮由服务端给的 editable / hideable 决定，前端不猜 id 前缀。
   // 手动录入的条目能改能删；交我办的条目只能隐藏；Canvas 的截止什么都不给。
   const rid = esc(it.id || '');
+  if (it.expires_at) bits.push('可恢复至 ' + esc(fmtTs(it.expires_at)));
   if (it.hidden) {
     bits.push(`<span class="act" data-restore="${rid}">恢复</span>`);
   } else if (it.editable) {
@@ -863,6 +865,10 @@ function row(it){
 function renderList(){
   const all = state.items || [];
   if (!all.length) {
+    if (state.canvasUnavailable) {
+      listEl.innerHTML = '<div class="empty"><b>Canvas 作业暂时查不到</b>可以稍后刷新。</div>';
+      return;
+    }
     // 用 <strong>：.empty b 是 display:block 的大字标题，这里要的是行内强调
     listEl.innerHTML = `<div class="empty"><b>这一段里没有内容</b>
       换个时间范围或问题类型再查一次，或者点右上角「+ 添加」记一条。<br>
@@ -911,7 +917,7 @@ listEl.addEventListener('click', async e => {
   }
   if (del) {
     e.preventDefault();
-    if (!confirm('删掉这条手动记录？删掉之后还能在「已删除」里恢复。')) return;
+    if (!confirm('删掉这条手动记录？十天内可以在「已删除」里恢复。')) return;
     if (await itemCall('DELETE', '/api/item/' + encodeURIComponent(del.dataset.del))) loadList();
     return;
   }
@@ -924,7 +930,7 @@ listEl.addEventListener('click', async e => {
   if (restore) {
     e.preventDefault();
     if (await itemCall('POST', '/api/item/' + encodeURIComponent(restore.dataset.restore) + '/restore')) {
-      if (state.hiddenView) loadHidden(); else loadList();
+      if (state.hiddenView) loadHidden(state.hiddenView === 'trash'); else loadList();
     }
     return;
   }
@@ -935,7 +941,8 @@ function noteFor(d, extra){
   const bits = [];
   const dl = (d.items||[]).filter(i=>i.kind==='deadline').length;
   const sc = (d.items||[]).length - dl;
-  bits.push(`共 ${d.count} 项` + (dl&&sc ? `（日程 ${sc} · ddl ${dl}）` : ''));
+  bits.push(`${d.canvas_source === 'none' ? '本地记录' : '共'} ${d.count} 项`
+    + (dl&&sc ? `（日程 ${sc} · ddl ${dl}）` : ''));
   bits.push(extra);
   if (d.demo) bits.push('演示数据');
   else if (d.cache_age != null) bits.push(`Canvas 数据更新于 ${fmtClock(Date.now() - d.cache_age*1000)}`);
@@ -988,6 +995,7 @@ async function loadList(refresh){
     applyDemo(d.demo, d.demo_banner);
 
     state.items = d.items || [];
+    state.canvasUnavailable = d.canvas_source === 'none';
     state.expanded = false;
 
     // 提示行说的是**服务端实际用的**区间，不是页面上选的，
@@ -1004,6 +1012,13 @@ async function loadList(refresh){
       a.href = '#';
       a.textContent = `　已隐藏 ${d.hidden_count} 条（点开恢复）`;
       a.onclick = ev => { ev.preventDefault(); loadHidden(); };
+      noteEl.appendChild(a);
+    }
+    if (d.trashed_count) {
+      const a = document.createElement('a');
+      a.href = '#';
+      a.textContent = `　已删除 ${d.trashed_count} 条（点开恢复）`;
+      a.onclick = ev => { ev.preventDefault(); loadHidden(true); };
       noteEl.appendChild(a);
     }
 
@@ -1092,17 +1107,18 @@ function exitEdit(){
 }
 $('#mCancel').onclick = () => exitEdit();
 
-/** 已隐藏的条目：能看、能恢复。数据来自 GET /api/items?hidden=1 */
-async function loadHidden(){
-  const r = await api('/api/items?hidden=1');
+/** 隐藏列表和回收站共用恢复入口。 */
+async function loadHidden(trash = false){
+  const r = await api(trash ? '/api/items?trashed=1' : '/api/items?hidden=1');
   const d = await r.json();
   if (!r.ok || !d.ok) { alert(d.error || '读取失败'); return; }
-  state.hiddenView = true;
-  state.hiddenItems = d.items || [];
+  state.hiddenView = trash ? 'trash' : 'hidden';
+  state.hiddenItems = (d.items || []).map(it => ({...it, hidden: true}));
+  const label = trash ? '删除' : '隐藏';
   noteEl.className = 'note';
   noteEl.textContent = state.hiddenItems.length
-    ? `已隐藏 ${state.hiddenItems.length} 条（只影响本机显示，交我办里的课表没变）`
-    : '没有隐藏的条目';
+    ? `已${label} ${state.hiddenItems.length} 条`
+    : `没有${label}的条目`;
   const back = document.createElement('a');
   back.href = '#';
   back.textContent = '　← 返回列表';
@@ -1110,7 +1126,7 @@ async function loadHidden(){
   noteEl.appendChild(back);
   listEl.innerHTML = state.hiddenItems.length
     ? state.hiddenItems.map(row).join('')
-    : '<div class="empty"><b>没有隐藏的条目</b></div>';
+    : `<div class="empty"><b>没有${label}的条目</b></div>`;
 }
 
 $('#addToggle').onclick = () => {

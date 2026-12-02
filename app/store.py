@@ -1,32 +1,17 @@
 # -*- coding: utf-8 -*-
-"""本地数据仓库：交我办日程的导入快照 + 手动录入的条目 + Canvas 缓存。
+"""SQLite 中的本地业务数据。交我办导入和双端同步仍使用 JSON。
 
-存这几个文件（都在 app/data/ 下，不进 Git）：
-
-    calendar.json   最近一次成功导入的交我办快照
-    manual.json     网页/语音自行录入的条目（删除留墓碑，见 delete_manual）
-    hides.json      交我办条目的隐藏记录（只藏不删，见 hide/restore）
-    canvas.json     最近一次成功抓到的 Canvas 待交作业（离线时靠它回答）
-    demo.json       只存演示模式的开关（演示条目本身每次现生成，见 demo.py）
-    device.json     这台设备的标识，手动条目的 id 用它打头，两端同步时靠它区分
-    sync.json       上一次同步的结果，只给人看，不参与合并
-
-两条贯穿全文件的约定：
-
-  · **写盘前 strip_derived，读盘后 decorate。** 落盘的只有事实，
-    "还剩多少天"这种话一律现算（见 model.DERIVED）。
-  · 所有读改写都在同一把锁里。服务进程里既处理网页请求、又有同步线程，
-    不锁的话两边同时改 manual.json 会丢更新。
-
-导入按**时间戳**判断新旧：文件里的 exported_at 不比已存的更新时直接跳过，
-所以重复拖同一个文件、或者拖了一个旧的备份，都不会把新数据覆盖掉。
+整份快照存为一个值，手动条目和隐藏记录按 ID 独立存储。
+写入只保存事实字段，读出时用 decorate 计算剩余时间等派生字段。
 """
 import json
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from model import (CST, KIND_DEADLINE, KIND_SCHEDULE, KINDS, SRC_MANUAL,
@@ -41,9 +26,21 @@ DEFAULT_DATA_DIR = os.path.join(HERE, "data")
 # 测试靠它避免碰到你真实的日历和手动记录。
 ENV_DATA_DIR = "NAIWOZHU_DATA_DIR"
 
-# 进程内串行化。锁放在模块级、所有实例共用：同一个进程里可能不止一个
-# Store 对象（服务一份、命令行一份），它们碰的是同一批文件。
-_LOCK = threading.RLock()
+MANUAL_RETENTION = timedelta(days=10)
+
+_LEGACY_VALUES = ("calendar", "canvas", "demo", "device", "sync")
+_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS state (name TEXT PRIMARY KEY, payload TEXT NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS manual (
+        id TEXT PRIMARY KEY, payload TEXT NOT NULL,
+        deleted INTEGER NOT NULL, expires_at REAL
+    )""",
+    "CREATE INDEX IF NOT EXISTS manual_expiry ON manual(expires_at) WHERE deleted = 1",
+    """CREATE TABLE IF NOT EXISTS hides (
+        id TEXT PRIMARY KEY, payload TEXT NOT NULL, deleted INTEGER NOT NULL
+    )""",
+    "CREATE TABLE IF NOT EXISTS purged_manual (id TEXT PRIMARY KEY)",
+)
 
 
 def _now_iso():
@@ -73,59 +70,129 @@ class Store:
         self.dir = (data_dir or os.environ.get(ENV_DATA_DIR)
                     or DEFAULT_DATA_DIR)
         self.inbox = os.path.join(self.dir, "inbox")
-        self.cal_path = os.path.join(self.dir, "calendar.json")
-        self.manual_path = os.path.join(self.dir, "manual.json")
-        self.hides_path = os.path.join(self.dir, "hides.json")
-        self.canvas_path = os.path.join(self.dir, "canvas.json")
-        self.demo_path = os.path.join(self.dir, "demo.json")
-        self.device_path = os.path.join(self.dir, "device.json")
-        self.sync_path = os.path.join(self.dir, "sync.json")
+        self.db_path = os.path.join(self.dir, "store.sqlite3")
         os.makedirs(self.inbox, exist_ok=True)
-        self._device_id = None
+        self._local = threading.local()
+        with self.transaction() as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                for statement in _SCHEMA:
+                    db.execute(statement)
+                self._import_legacy()
+                db.execute("PRAGMA user_version = 1")
+            elif version != 1:
+                raise ValueError(f"数据库版本不受支持：{version}")
+            self.device_id()
 
-    # ------------------------------------------------------------ 设备标识
+    @contextmanager
+    def transaction(self, *, write=True):
+        """同一线程的嵌套 Store 操作共用事务。跨进程写入由 SQLite 串行化。"""
+        db = getattr(self._local, "db", None)
+        if db is not None:
+            yield db
+            return
+        db = sqlite3.connect(self.db_path, timeout=10)
+        try:
+            db.execute("PRAGMA secure_delete = ON")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            self._local.db = db
+            with db:
+                yield db
+        finally:
+            self._local.db = None
+            db.close()
+
+    def _get(self, name):
+        with self.transaction(write=False) as db:
+            row = db.execute("SELECT payload FROM state WHERE name = ?", (name,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def _set(self, name, value):
+        with self.transaction() as db:
+            db.execute("INSERT OR REPLACE INTO state VALUES (?, ?)",
+                       (name, json.dumps(value, ensure_ascii=False)))
+
+    def _import_legacy(self):
+        """首次打开时一次性导入。损坏文件会使整个迁移回滚。"""
+        def read(name):
+            path = os.path.join(self.dir, name + ".json")
+            try:
+                with open(path, encoding="utf-8") as source:
+                    value = json.load(source)
+            except FileNotFoundError:
+                return None
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"无法迁移 {path}：{exc}") from exc
+            if not isinstance(value, dict):
+                raise ValueError(f"无法迁移 {path}：需要 JSON 对象")
+            return value
+
+        for name in _LEGACY_VALUES:
+            value = read(name)
+            if value is not None:
+                if name in ("calendar", "canvas") and "items" in value:
+                    if not isinstance(value["items"], list) or any(
+                        not isinstance(item, dict) for item in value["items"]
+                    ):
+                        raise ValueError(f"无法迁移 {name}.json：items 需要是条目列表")
+                    value["items"] = [strip_derived(item) for item in value["items"]]
+                self._set(name, value)
+
+        manual = read("manual") or {}
+        records = manual.get("items", [])
+        if not isinstance(records, list):
+            raise ValueError("无法迁移 manual.json：items 需要是列表")
+        seq = int(manual.get("seq") or 0)
+        if records:
+            did = self.device_id()
+            for record in records:
+                if not isinstance(record, dict) or not record.get("id"):
+                    raise ValueError("无法迁移 manual.json：条目缺少 ID")
+                match = re.fullmatch(rf"manual-{re.escape(did)}-(\d+)", str(record["id"]))
+                if match:
+                    seq = max(seq, int(match[1]))
+            for record in records:
+                if re.fullmatch(r"manual-\d+", str(record["id"])):
+                    seq += 1
+                    record.update(id=f"manual-{did}-{seq}")
+                    record.setdefault("device_id", did)
+                    record.setdefault("rev", 1)
+                self._save_manual(record)
+        self._set("manual_seq", seq)
+
+        hides = (read("hides") or {}).get("items", {})
+        if not isinstance(hides, dict):
+            raise ValueError("无法迁移 hides.json：items 需要是对象")
+        for rid, record in hides.items():
+            if not isinstance(record, dict):
+                raise ValueError("无法迁移 hides.json：隐藏记录需要是对象")
+            self._save_hide({**record, "id": rid})
+
     def device_id(self):
-        """这台设备的短标识（8 位十六进制），第一次用到时生成并落盘。
-
-        用途只有一个：让两台机器各自生成的手动条目 id 不可能撞车
-        （没有它，两端的第一条都是 manual-1，同步时会互相吞掉），
-        顺便给同步的裁决提供最后一道确定性。
-        """
-        with _LOCK:
-            if self._device_id:
-                return self._device_id
-            doc = self._read(self.device_path) or {}
+        doc = self._get("device") or {}
+        did = str(doc.get("id") or "").strip()
+        if did:
+            return did
+        with self.transaction():
+            doc = self._get("device") or {}
             did = str(doc.get("id") or "").strip()
             if not did:
                 did = secrets.token_hex(4)
-                self._write(self.device_path, {"id": did, "created_at": _now_iso()})
-            self._device_id = did
+                self._set("device", {"id": did, "created_at": _now_iso()})
             return did
 
-    # ------------------------------------------------------------ 读写
     @staticmethod
-    def _read(path):
-        if not os.path.exists(path):
-            return None
+    def _read_export(path):
         try:
-            with open(path, encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
+            with open(path, encoding="utf-8") as source:
+                return json.load(source)
+        except (OSError, ValueError):
             return None
-
-    @staticmethod
-    def _write(path, obj):
-        """先写临时文件再改名，避免写一半被中断留下坏文件。"""
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
 
     # ------------------------------------------------------------ 日历导入
     def calendar_snapshot(self):
         """原始快照（事实层）。同步和状态接口读它。"""
-        return self._read(self.cal_path) or {}
+        return self._get("calendar") or {}
 
     def calendar_items(self):
         """给页面/命令行用的条目：派生字段按**现在**重算。"""
@@ -148,7 +215,7 @@ class Store:
         调用方（sync）已经比较过 exported_at，这里不再判新旧——
         再判一次反而会把"对端明确更新"的情况挡掉。
         """
-        with _LOCK:
+        with self.transaction():
             snap = {
                 "exported_at": _as_iso(exported_at),
                 "timestamp_origin": (f"同步自另一台设备（{source_device}）"
@@ -159,7 +226,7 @@ class Store:
                 "stats": {"synced": True},
                 "items": [strip_derived(i) for i in (items or [])],
             }
-            self._write(self.cal_path, snap)
+            self._set("calendar", snap)
             return snap
 
     def import_payload(self, raw, filename=None, force=False, fallback_mtime=None):
@@ -167,7 +234,7 @@ class Store:
 
         返回一份说明：是否收下、是否因为旧而被跳过、解析到几条。
         """
-        with _LOCK:
+        with self.transaction():
             return self._import_locked(raw, filename, force, fallback_mtime)
 
     def _import_locked(self, raw, filename=None, force=False,
@@ -212,7 +279,7 @@ class Store:
             "keys_seen": payload.get("keys_seen") or [],
             "items": [strip_derived(i) for i in items],
         }
-        self._write(self.cal_path, snap)
+        self._set("calendar", snap)
 
         msg = f"已导入 {len(items)} 条日程"
         if old_at:
@@ -229,7 +296,7 @@ class Store:
     # 这里存最近一次**成功**抓取的结果，只用来在抓不到时顶上，
     # 抓取动作本身仍由 server.canvas_deadlines() 负责。
     def canvas_snapshot(self):
-        return self._read(self.canvas_path) or {}
+        return self._get("canvas") or {}
 
     def canvas_items(self):
         return [decorate(i) for i in (self.canvas_snapshot().get("items") or [])]
@@ -245,7 +312,7 @@ class Store:
         }
 
     def save_canvas(self, fetched_at, items, fetch_ok=True, origin_device=None):
-        with _LOCK:
+        with self.transaction():
             snap = {
                 "fetched_at": _as_iso(fetched_at),
                 "fetch_ok": bool(fetch_ok),
@@ -253,7 +320,7 @@ class Store:
                 "saved_at": _now_iso(),
                 "items": [strip_derived(i) for i in (items or [])],
             }
-            self._write(self.canvas_path, snap)
+            self._set("canvas", snap)
             return snap
 
     # ------------------------------------------------------------ 收件箱
@@ -283,7 +350,7 @@ class Store:
                     "error": f"收件箱是空的：{self.inbox}",
                     "inbox": self.inbox}
         newest = files[0]
-        raw = self._read(newest["path"])
+        raw = self._read_export(newest["path"])
         if raw is None:
             return {"ok": False, "error": f"{newest['name']} 不是合法的 JSON",
                     "inbox": self.inbox}
@@ -306,51 +373,86 @@ class Store:
         """演示模式开着吗。
 
         只有这一个布尔标志落盘，演示条目本身每次现生成（见 demo.py），
-        所以演示数据不可能混进 calendar.json / manual.json。
+        所以演示条目不会写入数据库。
         """
-        return bool((self._read(self.demo_path) or {}).get("on"))
+        return bool((self._get("demo") or {}).get("on"))
+
+    def canvas_pull_state(self):
+        return self._get("canvas_pull") or {}
+
+    def set_canvas_pull_state(self, *, attempted_at, error):
+        self._set("canvas_pull", {"attempted_at": _as_iso(attempted_at), "last_error": error})
 
     def set_demo(self, on):
-        self._write(self.demo_path, {"on": bool(on)})
+        self._set("demo", {"on": bool(on)})
         return bool(on)
 
     # ------------------------------------------------------------ 手动录入
-    def _manual_doc(self):
-        with _LOCK:
-            doc = self._read(self.manual_path) or {}
-            if not isinstance(doc.get("items"), list):
-                doc = {"seq": 0, "items": []}
-            return self._migrate_manual_ids(doc)
+    @staticmethod
+    def _manual_expiry(record):
+        deleted_at = parse_dt(record.get("deleted_at")) or parse_dt(record.get("updated_at"))
+        if record.get("deleted") and deleted_at is not None:
+            return (deleted_at + MANUAL_RETENTION).timestamp()
+        return None
 
-    def _migrate_manual_ids(self, doc):
-        """把旧格式的 manual-3 换成 manual-{设备}-{n}。
+    def _save_manual(self, record):
+        with self.transaction() as db:
+            db.execute("""INSERT INTO manual VALUES (?, ?, ?, ?)
+                          ON CONFLICT(id) DO UPDATE SET payload = excluded.payload,
+                          deleted = excluded.deleted, expires_at = excluded.expires_at""", (
+                str(record["id"]), json.dumps(strip_derived(record), ensure_ascii=False),
+                bool(record.get("deleted")), self._manual_expiry(record)))
 
-        不改这一步，两台机器各自的第一条都叫 manual-1，同步时会互相吞掉。
-        本仓库本来没有旧数据，纯属防御；真遇到了也只改一次。
-        """
-        legacy = [i for i in doc["items"]
-                  if isinstance(i, dict)
-                  and re.fullmatch(r"manual-\d+", str(i.get("id") or ""))]
-        if not legacy:
-            return doc
-        did = self.device_id()
-        for it in legacy:
-            doc["seq"] = int(doc.get("seq") or 0) + 1
-            it["id"] = f"manual-{did}-{doc['seq']}"
-            it.setdefault("device_id", did)
-            it.setdefault("rev", 1)
-        self._write(self.manual_path, doc)
-        return doc
+    def _manual_record(self, item_id):
+        with self.transaction(write=False) as db:
+            row = db.execute("SELECT payload FROM manual WHERE id = ?", (str(item_id),)).fetchone()
+            return json.loads(row[0]) if row else None
 
     def manual_items(self, include_deleted=False):
-        """手动条目。墓碑默认不出现，同步要看得传 include_deleted=True。"""
-        with _LOCK:
-            out = []
-            for i in self._manual_doc()["items"]:
-                if not include_deleted and i.get("deleted"):
-                    continue
-                out.append(decorate(i))
-            return out
+        """墓碑默认不出现，同步要看得传 include_deleted=True。"""
+        where = "" if include_deleted else " WHERE deleted = 0"
+        with self.transaction(write=False) as db:
+            rows = db.execute("SELECT payload FROM manual" + where + " ORDER BY rowid")
+            return [decorate(json.loads(row[0])) for row in rows]
+
+    def trashed_manual(self, now=None):
+        now = now or datetime.now(timezone.utc)
+        with self.transaction(write=False) as db:
+            rows = db.execute(
+                """SELECT payload, expires_at FROM manual
+                   WHERE deleted = 1 AND (expires_at IS NULL OR expires_at > ?)
+                   ORDER BY expires_at, id""", (now.timestamp(),))
+            return [
+                {**decorate(json.loads(payload)),
+                 "expires_at": datetime.fromtimestamp(expires, CST).isoformat()
+                 if expires is not None else None}
+                for payload, expires in rows
+            ]
+
+    def purged_manual_ids(self):
+        with self.transaction(write=False) as db:
+            return [row[0] for row in db.execute("SELECT id FROM purged_manual ORDER BY id")]
+
+    def apply_manual_purges(self, item_ids):
+        """只保留 ID，阻止对端重新送来旧条目。正文与标记在同一事务更新。"""
+        with self.transaction() as db:
+            before = db.total_changes
+            db.executemany("INSERT OR IGNORE INTO purged_manual VALUES (?)",
+                           ((rid,) for rid in item_ids))
+            added = db.total_changes - before
+            if added:
+                db.execute("DELETE FROM manual WHERE id IN (SELECT id FROM purged_manual)")
+            return added
+
+    def purge_expired_manual(self, now=None):
+        now = now or datetime.now(timezone.utc)
+        with self.transaction() as db:
+            ids = [row[0] for row in db.execute(
+                "SELECT id FROM manual WHERE deleted = 1 AND expires_at <= ?",
+                (now.timestamp(),))]
+            if ids:
+                self.apply_manual_purges(ids)
+            return ids
 
     def add_manual(self, kind, title, *, due=None, start=None, end=None,
                    all_day=False, location="", course="", note=""):
@@ -371,11 +473,16 @@ class Store:
         if not title:
             raise ValueError("标题不能为空")
 
-        with _LOCK:
-            doc = self._manual_doc()
-            doc["seq"] = int(doc.get("seq") or 0) + 1
+        with self.transaction() as db:
+            seq = int(self._get("manual_seq") or 0) + 1
             did = self.device_id()
-            item_id = f"manual-{did}-{doc['seq']}"
+            item_id = f"manual-{did}-{seq}"
+            while db.execute("SELECT id FROM manual WHERE id = ? UNION ALL "
+                             "SELECT id FROM purged_manual WHERE id = ?",
+                             (item_id, item_id)).fetchone():
+                seq += 1
+                item_id = f"manual-{did}-{seq}"
+            self._set("manual_seq", seq)
 
             if kind == KIND_DEADLINE:
                 d = parse_dt(due)
@@ -399,50 +506,38 @@ class Store:
             item["device_id"] = did
             item["deleted"] = False
 
-            fact = strip_derived(item)
-            doc["items"].append(fact)
-            self._write(self.manual_path, doc)
-            return decorate(fact)
+            self._save_manual(item)
+            return decorate(item)
 
     def delete_manual(self, item_id):
-        """删一条。留下墓碑、不做物理删除，否则同步时对方那份会把它复活。"""
-        with _LOCK:
-            doc = self._manual_doc()
-            for it in doc["items"]:
-                if str(it.get("id")) != str(item_id):
-                    continue
-                if it.get("deleted"):
-                    return {"ok": True, "removed": item_id, "already": True}
-                it["deleted"] = True
-                it["deleted_at"] = _now_iso()
-                it["updated_at"] = it["deleted_at"]
-                it["rev"] = int(it.get("rev") or 1) + 1
-                self._write(self.manual_path, doc)
-                return {"ok": True, "removed": item_id}
-            return {"ok": False, "error": f"没有这条手动条目：{item_id}"}
+        """软删除，重复调用保留首次删除时间。"""
+        with self.transaction():
+            item = self._manual_record(item_id)
+            if item is None:
+                return {"ok": False, "error": f"没有这条手动条目：{item_id}"}
+            if item.get("deleted"):
+                return {"ok": True, "removed": item_id, "already": True}
+            now = _now_iso()
+            item.update(deleted=True, deleted_at=now, updated_at=now,
+                        rev=int(item.get("rev") or 1) + 1)
+            self._save_manual(item)
+            return {"ok": True, "removed": item_id}
 
     def upsert_manual_records(self, records):
-        """把一批条目并进 manual.json，逐条按 rec_key 取新的。
-
-        同步用。传进来的是**合并结果**，但落地时仍然逐条比较：
-        从"算出合并结果"到"写盘"之间，本机可能又加了一条。
-        """
-        with _LOCK:
-            doc = self._manual_doc()
-            by_id = {str(i.get("id")): i for i in doc["items"]}
+        """同步时按版本合并，已经清除的条目不再接收。"""
+        with self.transaction():
+            purged = set(self.purged_manual_ids())
             written = 0
             for rec in records or []:
                 if not isinstance(rec, dict) or rec.get("id") in (None, ""):
                     continue
-                rid = str(rec.get("id"))
-                cur = by_id.get(rid)
+                rid = str(rec["id"])
+                if rid in purged:
+                    continue
+                cur = self._manual_record(rid)
                 if cur is None or rec_key(rec) > rec_key(cur):
-                    by_id[rid] = strip_derived(rec)
+                    self._save_manual(rec)
                     written += 1
-            if written:
-                doc["items"] = sorted(by_id.values(),
-                                      key=lambda i: str(i.get("id")))
-                self._write(self.manual_path, doc)
             return written
 
     # ------------------------------------------------------------ 改一条手动条目
@@ -468,24 +563,21 @@ class Store:
             raise ItemError("这些字段改不了：" + "、".join(unknown))
         if not fields:
             raise ItemError("没有要改的字段")
-        with _LOCK:
-            doc = self._manual_doc()
-            for it in doc["items"]:
-                if str(it.get("id")) != rid:
-                    continue
-                if it.get("deleted"):
-                    raise ItemError("这条已经删掉了，先恢复再改", 404)
-                kind = it.get("kind")
-                allowed = self.PATCH_BY_KIND.get(kind) or ()
-                bad = [k for k in fields if k not in allowed]
-                if bad:
-                    raise ItemError(f"这条是「{kind}」，改不了：" + "、".join(bad))
-                self._apply_manual_fields(it, fields)
-                it["updated_at"] = _now_iso()
-                it["rev"] = int(it.get("rev") or 1) + 1
-                self._write(self.manual_path, doc)
-                return decorate(strip_derived(it))
-            raise ItemError(f"没有这条手动条目：{rid}", 404)
+        with self.transaction():
+            item = self._manual_record(rid)
+            if item is None:
+                raise ItemError(f"没有这条手动条目：{rid}", 404)
+            if item.get("deleted"):
+                raise ItemError("这条已经删掉了，先恢复再改", 404)
+            kind = item.get("kind")
+            allowed = self.PATCH_BY_KIND.get(kind) or ()
+            bad = [k for k in fields if k not in allowed]
+            if bad:
+                raise ItemError(f"这条是「{kind}」，改不了：" + "、".join(bad))
+            self._apply_manual_fields(item, fields)
+            item.update(updated_at=_now_iso(), rev=int(item.get("rev") or 1) + 1)
+            self._save_manual(item)
+            return decorate(item)
 
     @staticmethod
     def _apply_manual_fields(it, fields):
@@ -523,141 +615,93 @@ class Store:
             it["end_at"] = end.isoformat() if end else None
 
     def restore_manual(self, item_id):
-        """把删掉的手动条目恢复回来。
-
-        恢复**不能**物理删记录：对端还存着那条墓碑，一同步就会把它复活。
-        所以这里写一条 deleted=False、rev 更大的记录，合并时自然赢。
-        """
+        """恢复仍在保留期内的手动条目。"""
         rid = str(item_id)
-        with _LOCK:
-            doc = self._manual_doc()
-            for it in doc["items"]:
-                if str(it.get("id")) != rid:
-                    continue
-                if not it.get("deleted"):
-                    return {"ok": True, "restored": rid, "already": True}
-                it["deleted"] = False
-                it.pop("deleted_at", None)
-                it["updated_at"] = _now_iso()
-                it["rev"] = int(it.get("rev") or 1) + 1
-                self._write(self.manual_path, doc)
-                return {"ok": True, "restored": rid}
-            return {"ok": False, "error": f"没有这条手动条目：{rid}"}
+        with self.transaction():
+            item = self._manual_record(rid)
+            if item is None:
+                return {"ok": False, "error": f"没有这条手动条目：{rid}"}
+            if not item.get("deleted"):
+                return {"ok": True, "restored": rid, "already": True}
+            now = _now_iso()
+            expires = self._manual_expiry(item)
+            if expires is not None and parse_dt(now).timestamp() >= expires:
+                return {"ok": False, "error": "这条手动条目已过恢复期限"}
+            item.pop("deleted_at", None)
+            item.update(deleted=False, updated_at=now,
+                        rev=int(item.get("rev") or 1) + 1)
+            self._save_manual(item)
+            return {"ok": True, "restored": rid}
 
     # ------------------------------------------------------------ 隐藏（交我办条目）
-    def _hides_doc(self):
-        """hides.json：交我办条目「不显示」的记录。
+    def _save_hide(self, record):
+        with self.transaction() as db:
+            db.execute("INSERT OR REPLACE INTO hides VALUES (?, ?, ?)", (
+                str(record["id"]), json.dumps(strip_derived(record), ensure_ascii=False),
+                bool(record.get("deleted"))))
 
-        结构故意和 manual.json 的墓碑一致（deleted / deleted_at / updated_at /
-        rev / device_id），同步合并就能直接复用 rec_key 的全序比较。
-        交我办的原始快照一个字都不改，导入一次也不会把隐藏冲掉。
-        """
-        with _LOCK:
-            doc = self._read(self.hides_path) or {}
-            if not isinstance(doc.get("items"), dict):
-                doc = {"schema": 1, "items": {}}
-            return doc
+    def _hide_record(self, item_id):
+        with self.transaction(write=False) as db:
+            row = db.execute("SELECT payload FROM hides WHERE id = ?", (item_id,)).fetchone()
+            return json.loads(row[0]) if row else None
 
     def hidden_ids(self):
-        """当前被隐藏的条目 id 集合。读路径每查一次都要，所以只读这一份文件。"""
-        with _LOCK:
-            return {str(k) for k, v in self._hides_doc()["items"].items()
-                    if isinstance(v, dict) and v.get("deleted")}
+        with self.transaction(write=False) as db:
+            return {row[0] for row in db.execute("SELECT id FROM hides WHERE deleted = 1")}
 
     def hide_items(self, include_deleted=True):
-        """全部隐藏记录（含「恢复」留下的墓碑），同步用。"""
-        with _LOCK:
-            out = []
-            for rid, rec in self._hides_doc()["items"].items():
-                if not isinstance(rec, dict):
-                    continue
-                if not include_deleted and rec.get("deleted"):
-                    continue
-                out.append({**rec, "id": str(rid)})
-            out.sort(key=lambda r: str(r.get("id")))
-            return out
+        """全部隐藏记录（含恢复留下的版本），供同步使用。"""
+        where = "" if include_deleted else " WHERE deleted = 0"
+        with self.transaction(write=False) as db:
+            rows = db.execute("SELECT payload FROM hides" + where + " ORDER BY id")
+            return [json.loads(row[0]) for row in rows]
 
     def set_hidden(self, item_id):
-        """隐藏一条。幂等：已经藏过就原样返回。"""
         rid = str(item_id)
-        with _LOCK:
-            doc = self._hides_doc()
-            cur = doc["items"].get(rid)
-            if isinstance(cur, dict) and cur.get("deleted"):
+        with self.transaction():
+            record = self._hide_record(rid) or {}
+            if record.get("deleted"):
                 return {"ok": True, "hidden": rid, "already": True}
             now = _now_iso()
-            rec = dict(cur) if isinstance(cur, dict) else {}
-            rec.update({"id": rid, "deleted": True, "deleted_at": now,
-                        "updated_at": now,
-                        "rev": int(rec.get("rev") or 0) + 1,
-                        "device_id": self.device_id()})
-            doc["items"][rid] = rec
-            self._write(self.hides_path, doc)
-            return {"ok": True, "hidden": rid, "rev": rec["rev"]}
+            record.update(id=rid, deleted=True, deleted_at=now, updated_at=now,
+                          rev=int(record.get("rev") or 0) + 1, device_id=self.device_id())
+            self._save_hide(record)
+            return {"ok": True, "hidden": rid, "rev": record["rev"]}
 
     def clear_hidden(self, item_id):
-        """恢复被隐藏的条目。
-
-        和 restore_manual 同理，不能物理删记录：对端还留着那条隐藏记录，
-        一同步就会重新藏上。这里写 deleted=False、rev+1 的记录。
-        """
         rid = str(item_id)
-        with _LOCK:
-            doc = self._hides_doc()
-            cur = doc["items"].get(rid)
-            if not isinstance(cur, dict) or not cur.get("deleted"):
+        with self.transaction():
+            record = self._hide_record(rid)
+            if not record or not record.get("deleted"):
                 return {"ok": True, "restored": rid, "already": True}
-            cur["deleted"] = False
-            cur.pop("deleted_at", None)
-            cur["updated_at"] = _now_iso()
-            cur["rev"] = int(cur.get("rev") or 0) + 1
-            doc["items"][rid] = cur
-            self._write(self.hides_path, doc)
+            record.pop("deleted_at", None)
+            record.update(deleted=False, updated_at=_now_iso(), rev=int(record.get("rev") or 0) + 1)
+            self._save_hide(record)
             return {"ok": True, "restored": rid}
 
     def upsert_hides(self, records):
-        """把一批隐藏记录并进 hides.json，逐条按 rec_key 取新的。同步用。"""
-        with _LOCK:
-            doc = self._hides_doc()
-            by_id = {str(k): v for k, v in doc["items"].items()
-                     if isinstance(v, dict)}
+        with self.transaction():
             written = 0
             for rec in records or []:
                 if not isinstance(rec, dict) or rec.get("id") in (None, ""):
                     continue
-                rid = str(rec.get("id"))
-                cur = by_id.get(rid)
+                cur = self._hide_record(str(rec["id"]))
                 if cur is None or rec_key(rec) > rec_key(cur):
-                    by_id[rid] = strip_derived(rec)
+                    self._save_hide(rec)
                     written += 1
-            if written:
-                doc["items"] = dict(sorted(by_id.items()))
-                self._write(self.hides_path, doc)
             return written
 
     def prune_hides(self, alive_ids, keep_days=30):
-        """清掉「条目已经不在了」且放够时间的隐藏记录。返回清掉的 id 列表。
-
-        留一段时间是因为对端可能还没同步到这条隐藏记录，清太早会把它复活。
-        """
+        """清掉长时间未出现在交我办快照中的隐藏记录。"""
         alive = {str(x) for x in (alive_ids or [])}
         cutoff = datetime.now(timezone.utc) - timedelta(days=keep_days)
-        with _LOCK:
-            doc = self._hides_doc()
-            kept, dropped = {}, []
-            for rid, rec in doc["items"].items():
-                key = str(rid)
-                if key in alive or not isinstance(rec, dict):
-                    kept[key] = rec
-                    continue
-                t = parse_dt(rec.get("deleted_at") or rec.get("updated_at"))
-                if t is not None and t < cutoff:
-                    dropped.append(key)
-                else:
-                    kept[key] = rec
-            if dropped:
-                doc["items"] = kept
-                self._write(self.hides_path, doc)
+        with self.transaction() as db:
+            dropped = []
+            for rec in self.hide_items():
+                when = parse_dt(rec.get("deleted_at") or rec.get("updated_at"))
+                if rec["id"] not in alive and when is not None and when < cutoff:
+                    dropped.append(rec["id"])
+            db.executemany("DELETE FROM hides WHERE id = ?", ((rid,) for rid in dropped))
             return dropped
 
     def orphan_hides(self):
@@ -668,18 +712,18 @@ class Store:
 
     # ------------------------------------------------------------ 同步状态
     def sync_state(self):
-        return self._read(self.sync_path) or {}
+        return self._get("sync") or {}
 
     def set_sync_state(self, **fields):
-        with _LOCK:
-            doc = self._read(self.sync_path) or {}
+        with self.transaction():
+            doc = self._get("sync") or {}
             doc.update(fields)
-            self._write(self.sync_path, doc)
+            self._set("sync", doc)
             return doc
 
     # ------------------------------------------------------------ 汇总
     def all_items(self, kind=None):
-        """把三类来源合起来：Canvas（deadline）、交我办（日程）、手动（两者皆可）。"""
+        """汇总交我办快照和手动录入。"""
         items = list(self.calendar_items()) + list(self.manual_items())
         if kind:
             items = [i for i in items if i.get("kind") == kind]
@@ -704,14 +748,12 @@ class Store:
         删除/隐藏过的也找得到——恢复、幂等判断都要靠它。
         """
         rid = str(item_id)
-        with _LOCK:
+        with self.transaction(write=False):
             for it in self.calendar_snapshot().get("items") or []:
                 if str(it.get("id")) == rid:
                     return decorate(it)
-            for it in self._manual_doc()["items"]:
-                if str(it.get("id")) == rid:
-                    return decorate(it)
-        return None
+            item = self._manual_record(rid)
+            return decorate(item) if item is not None else None
 
     def hidden_calendar_items(self):
         """被隐藏的交我办条目（网页上的「已隐藏」列表与恢复用）。"""

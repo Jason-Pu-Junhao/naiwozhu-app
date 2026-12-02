@@ -239,7 +239,7 @@ def main():
         ok &= check("非 JSON 响应抛的是 CanvasError", False, "居然没抛")
     except CanvasError as e:
         ok &= check("★非 JSON 响应会包成 CanvasError",
-                    "不是 JSON" in str(e) and "请先登录" in str(e), str(e)[:60])
+                    e.code == "invalid_response" and "请先登录" not in str(e), str(e)[:60])
     except Exception as e:
         ok &= check("★非 JSON 响应会包成 CanvasError", False, f"抛的是 {type(e).__name__}")
 

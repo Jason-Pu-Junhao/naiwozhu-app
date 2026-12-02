@@ -9,10 +9,14 @@
 运行：
     .venv/bin/python app/test/test_store.py
 """
+import json
 import os
 import shutil
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -219,7 +223,7 @@ def main():
               sorted(d2))
 
         print("\n派生字段不落盘、读的时候现算")
-        raw = st._read(st.cal_path) or {}
+        raw = st.calendar_snapshot()
         check("★磁盘上的日历条目没有 remaining",
               all("remaining" not in i for i in (raw.get("items") or [])))
         check("★读出来又有（按现在重算）",
@@ -266,7 +270,7 @@ def main():
               st.canvas_meta()["fetched_at"] == "2026-10-20T10:00:00+08:00")
         check("来源设备记下来了", st.canvas_meta()["origin_device"] == did)
         check("读出来带派生字段", bool(st.canvas_items()[0].get("remaining")))
-        raw_cv = st._read(st.canvas_path) or {}
+        raw_cv = st.canvas_snapshot()
         check("★canvas 写盘也没有派生字段",
               all(k not in raw_cv["items"][0] for k in model.DERIVED))
 
@@ -282,18 +286,60 @@ def main():
               bool(st.calendar_items()[0].get("when_local")))
 
         print("\n旧格式 id 会被迁移")
-        legacy = Store(data_dir=os.path.join(tmp, "legacy"))
-        legacy._write(legacy.manual_path, {"seq": 2, "items": [
+        legacy_dir = Path(tmp, "legacy")
+        legacy_dir.mkdir()
+        legacy_file = legacy_dir / "manual.json"
+        legacy_file.write_text(json.dumps({"seq": 2, "items": [
             {"kind": model.KIND_DEADLINE, "id": "manual-1", "title": "老条目",
              "source": model.SRC_MANUAL, "due_at": "2026-12-01T23:59:00+08:00",
              "created_at": "2026-10-01T00:00:00+08:00"},
-        ]})
+        ]}), encoding="utf-8")
+        legacy = Store(data_dir=legacy_dir)
         migrated = legacy.manual_items()
         check("★旧 id 被改成带设备号的",
               migrated[0]["id"].startswith(f"manual-{legacy.device_id()}-"),
               migrated[0]["id"])
         check("迁移后补上了同步用的字段",
               all(k in migrated[0] for k in ("device_id", "rev")), sorted(migrated[0]))
+
+        old_id = migrated[0]["id"]
+        legacy.delete_manual(old_id)
+        check("★重新打开不会重复导入旧 JSON",
+              Store(data_dir=legacy_dir).manual_items() == [] and legacy_file.is_file())
+
+        print("\nSQLite 回收站")
+        now = datetime(2026, 12, 2, 8, tzinfo=timezone.utc)
+        record = legacy.add_manual(model.KIND_DEADLINE, "十天回收测试", due="2026-12-31")
+        rid = record["id"]
+        with patch.object(store_mod, "_now_iso", return_value=now.isoformat()):
+            legacy.delete_manual(rid)
+        check("回收站列出十天内的记录",
+              any(it["id"] == rid for it in legacy.trashed_manual(now)))
+        check("重复删除仍是首次删除时间",
+              legacy.delete_manual(rid).get("already")
+              and legacy.get_item(rid)["deleted_at"] == now.isoformat())
+        check("差一秒到期仍保留",
+              rid not in legacy.purge_expired_manual(now + timedelta(days=10, seconds=-1)))
+        with patch.object(store_mod, "_now_iso", return_value=(now + timedelta(days=10)).isoformat()):
+            check("恰好十天后拒绝恢复", not legacy.restore_manual(rid)["ok"])
+        check("到期清除正文、只保留 ID",
+              rid in legacy.purge_expired_manual(now + timedelta(days=10))
+              and legacy.get_item(rid) is None and rid in legacy.purged_manual_ids())
+        check("旧副本不能重新导入", legacy.upsert_manual_records([record]) == 0)
+
+        corrupt_dir = Path(tmp, "corrupt-migration")
+        corrupt_dir.mkdir()
+        (corrupt_dir / "device.json").write_text('{"id":"fixed123"}', encoding="utf-8")
+        bad_hides = corrupt_dir / "hides.json"
+        bad_hides.write_text("{", encoding="utf-8")
+        try:
+            Store(data_dir=corrupt_dir)
+            check("坏 JSON 迁移失败", False)
+        except ValueError:
+            check("坏 JSON 迁移失败", True)
+        bad_hides.write_text("{}", encoding="utf-8")
+        check("迁移失败后可重试并保留设备 ID",
+              Store(data_dir=corrupt_dir).device_id() == "fixed123")
 
         print("\n坏文件")
         check("不是 JSON 对象会被拒",
@@ -330,10 +376,10 @@ def main():
         print("\n孤儿隐藏记录会被清掉")
         hs.set_hidden("cal-ghost")
         check("孤儿会计数", hs.orphan_hides() == ["cal-ghost"], hs.orphan_hides())
-        doc = hs._hides_doc()
-        doc["items"]["cal-ghost"]["deleted_at"] = "2020-01-01T00:00:00+08:00"
-        doc["items"]["cal-ghost"]["updated_at"] = "2020-01-01T00:00:00+08:00"
-        hs._write(hs.hides_path, doc)
+        old_hide = hs._hide_record("cal-ghost")
+        old_hide.update(deleted_at="2020-01-01T00:00:00+08:00",
+                        updated_at="2020-01-01T00:00:00+08:00")
+        hs._save_hide(old_hide)
         hs.set_hidden(target)          # 这条还活着，不该被清
         dropped = hs.prune_hides([i["id"] for i in hs.calendar_items()], keep_days=30)
         check("★放够时间的孤儿被清掉", dropped == ["cal-ghost"], dropped)

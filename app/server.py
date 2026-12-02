@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from flask import Flask, jsonify, request, send_file, send_from_directory
+from requests.exceptions import RequestException, Timeout
 
 import config
 import demo
@@ -54,9 +55,9 @@ BROWSER_DIR = os.path.join(ROOT, "tools", "browser")
 EXPORT_SCRIPT = os.path.join(BROWSER_DIR, "naiwozhu.user.js")
 EXTENSION_ZIP = "naiwozhu-extension.zip"
 
-# Canvas 抓一次要遍历所有课程逐页翻，比较慢；同一个结果在这么多秒内复用，
-# 不同问法共用同一次抓取。设 0 等于关掉缓存。
-CACHE_TTL = int(os.environ.get("NAIWOZHU_CACHE_TTL", "120"))
+CANVAS_PULL_INTERVAL = max(1, int(os.environ.get(
+    "NAIWOZHU_CANVAS_PULL_INTERVAL", os.environ.get("NAIWOZHU_CACHE_TTL", "900"))))
+MAINTENANCE_INTERVAL = 60
 
 app = Flask(__name__, static_folder=os.path.join(HERE, "static"),
             static_url_path="/static")
@@ -118,70 +119,71 @@ def _guard_api():
     return None
 
 
-# ---------------------------------------------------------------- 缓存
-#
-# 只缓存 Canvas 那一路（本机数据和演示数据都是现成的，不需要缓存）。
-# 存的是**未经筛选**的全量结果，时间窗和课程筛选在内存里做，
-# 所以"这周有什么安排"和"高数有什么作业"共用同一次网络抓取。
-_cache = {"snap": None}          # (抓取时刻, 条目列表)
-_cache_lock = threading.Lock()
-
-# 上一次失败的时刻与说法。失败之后先安静一会儿，别每问一次都重新耗一个
-# 连接超时。树莓派连着没有出口的热点时，不这么做的话每次查询都要等 5–25 秒。
-# 设 0 等于关掉这个退让。
-FAIL_BACKOFF = int(os.environ.get("NAIWOZHU_FAIL_BACKOFF", "60"))
-_fail = {"at": None, "note": ""}
+# ---------------------------------------------------------------- Canvas 快照
+_canvas_pull_lock = threading.Lock()
+_canvas_wake = threading.Event()
+_CANVAS_FAILURE_TEXT = {
+    "auth": "没有权限，请检查 Canvas 令牌",
+    "timeout": "拉取超时",
+    "rate_limited": "请求被限流",
+    "unavailable": "服务暂时不可用",
+    "invalid_response": "返回的数据格式异常",
+    "partial": "部分课程拉取失败，本次结果可能不全",
+}
 
 
-def reset_cache():
-    """清掉内存缓存。手动刷新、切演示模式都走这里，顺带允许立刻重试。"""
-    with _cache_lock:
-        _cache["snap"] = None
-    _fail["at"] = None
-    _fail["note"] = ""
+def _canvas_event(code, now, *, partial=False):
+    return {"source": "canvas", "code": code, "occurred_at": now.isoformat(),
+            "retryable": code in ("timeout", "rate_limited", "unavailable"),
+            "partial": partial}
 
 
-def _mark_failure(note):
-    """记下一次失败：缓存放掉，并且接下来 FAIL_BACKOFF 秒内不再打网络。"""
-    with _cache_lock:
-        _cache["snap"] = None
-    _fail["at"] = time.monotonic()
-    _fail["note"] = note
+def pull_canvas():
+    """后台和手动刷新共用。拉取网络数据时不持有数据库事务。"""
+    if not _canvas_pull_lock.acquire(blocking=False):
+        return
+    try:
+        cfg = config.load()
+        if not cfg["token"] or store.demo_on():
+            return
 
+        now = datetime.now(timezone.utc)
+        items, error = [], None
+        try:
+            client = CanvasClient(cfg["base"], cfg["token"])
+            try:
+                svc = DDLService(client)
+                items = svc.pending(show_all=False)
+                skipped = getattr(svc, "skipped", [])
+                if skipped:
+                    codes = {rec.get("code") for rec in skipped}
+                    code = next(iter(codes)) if len(codes) == 1 else "unavailable"
+                    error = _canvas_event(code or "unavailable", now, partial=True)
+            finally:
+                client.s.close()
+        except CanvasError as exc:
+            error = _canvas_event(exc.code, now)
+        except Timeout:
+            error = _canvas_event("timeout", now)
+        except RequestException:
+            error = _canvas_event("unavailable", now)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            error = _canvas_event("invalid_response", now)
 
-def _failing_recently():
-    return (_fail["at"] is not None
-            and time.monotonic() - _fail["at"] < FAIL_BACKOFF)
-
-
-def cache_age():
-    """缓存有多旧（秒）；从没抓过时返回 None。"""
-    snap = _cache["snap"]
-    if snap is None:
-        return None
-    return max(0.0, time.monotonic() - snap[0])
-
-
-def _canvas_sig(items):
-    """条目内容的指纹，用来判断"和上次抓的一样吗"，避免反复写盘。"""
-    return [(str(i.get("id")), str(i.get("due_at")), str(i.get("title")))
-            for i in items or []]
-
-
-def _disk_canvas():
-    """最近一次成功抓到的 Canvas 数据，返回 (items, source, stale_seconds)。"""
-    snap = store.canvas_snapshot()
-    items = store.canvas_items()
-    if not snap or not items:
-        return [], "none", None
-    fetched = model.parse_dt(snap.get("fetched_at"))
-    stale = None
-    if fetched is not None:
-        stale = max(0, int((datetime.now(timezone.utc) - fetched).total_seconds()))
-    origin = snap.get("origin_device")
-    mine = store.device_id()
-    source = "disk_local" if (not origin or origin == mine) else "disk_peer"
-    return items, source, stale
+        with store.transaction():
+            latest = config.load()
+            if store.demo_on() or (latest["token"], latest["base"]) != (cfg["token"], cfg["base"]):
+                return
+            if error is None:
+                current = store.canvas_meta()
+                fetched = model.parse_dt(current["fetched_at"])
+                if not current["fetch_ok"] or fetched is None or now >= fetched:
+                    store.save_canvas(now, items, origin_device=store.device_id())
+            store.set_canvas_pull_state(attempted_at=now, error=error)
+        if error is None:
+            _wake.set()
+    finally:
+        _canvas_pull_lock.release()
 
 
 def _stale_text(seconds):
@@ -196,105 +198,68 @@ def _stale_text(seconds):
     return f"{seconds // 86400} 天前的"
 
 
-def _with_fallback(note):
-    """抓不到时，把"用的是多久前的缓存"接在失败说明后面。"""
-    items, source, stale = _disk_canvas()
-    if items:
-        return items, f"{note} 现在用的是{_stale_text(stale)}缓存。", source, stale
-    return [], note, "none", None
+def _canvas_age(fetched_at):
+    fetched = model.parse_dt(fetched_at)
+    return max(0, int((datetime.now(timezone.utc) - fetched).total_seconds())) if fetched else None
 
 
 def canvas_deadlines():
-    """取 Canvas 上未交的作业。
-
-    返回 (items, warning) —— 这个签名对外保持不变，别的地方（命令行、
-    协作者写的脚本）都按两个值解包。
-
-    想知道"这批数据是不是缓存、有多旧"，用 canvas_deadlines_detail()。
-    两层缓存，分工不同：
-      · 内存那层（CACHE_TTL 秒）省网络——同一个页面反复查不用反复抓；
-      · 磁盘那层管"抓不到的时候"——断网、令牌失效、树莓派刚开机都靠它。
-    出错**不写进内存缓存**，否则一次网络抖动会被放大成两分钟不可用。
-    """
-    items, warning, _source, _stale = canvas_deadlines_detail()
+    items, warning, _, _ = canvas_deadlines_detail()
     return items, warning
 
 
 def canvas_deadlines_detail():
-    """同上，但多给两个值：(items, warning, source, stale_seconds)。
+    """普通请求读取最近一次完整快照，空快照也是有效数据。"""
+    with store.transaction(write=False):
+        snap = store.canvas_snapshot()
+        error = store.canvas_pull_state().get("last_error")
+        valid = bool(snap.get("fetch_ok"))
+        source = "none"
+        if valid:
+            origin = snap.get("origin_device")
+            source = "disk_local" if not origin or origin == store.device_id() else "disk_peer"
+    if error:
+        code = "partial" if error["partial"] else error["code"]
+        reason = "Canvas " + _CANVAS_FAILURE_TEXT.get(code, _CANVAS_FAILURE_TEXT["unavailable"])
+    elif not config.load()["token"]:
+        reason = "本机未配置 Canvas 令牌"
+    elif not valid:
+        reason = "Canvas 尚未取得完整快照"
+    else:
+        reason = None
 
-    source 是 live / disk_local / disk_peer / none 之一，
-    页面靠它说清"这批 ddl 是刚抓的，还是几天前留下的"。
+    if not valid:
+        return [], f"{reason}，暂时无法查询 Canvas。", source, None
+    age = _canvas_age(snap.get("fetched_at"))
+    if reason:
+        warning = f"{reason}。现在使用{_stale_text(age)}完整缓存。"
+    elif age is not None and age >= CANVAS_PULL_INTERVAL:
+        warning = f"当前使用{_stale_text(age)}Canvas 缓存。"
+    else:
+        warning = None
+    items = [model.decorate(item) for item in (snap.get("items") or [])]
+    return items, warning, source, age
 
-    抓不到时的三层退让：
-      1. 内存缓存（CACHE_TTL 秒内直接给）；
-      2. 磁盘缓存（上次成功抓到的，标明有多旧、是不是从另一台机器同步来的）；
-      3. 刚失败过就先不再试（FAIL_BACKOFF 秒），免得每次查询都重新等超时。
-    """
-    cfg = config.load()
 
-    if not cfg["token"]:
-        reset_cache()
-        items, source, stale = _disk_canvas()
-        if items:
-            return (items,
-                    f"本机没有 Canvas 访问令牌，用的是{_stale_text(stale)}缓存。",
-                    source, stale)
-        return [], "还没配置 Canvas 访问令牌，所以这次只有本地记录。", "none", None
-
-    snap = _cache["snap"]
-    if snap is not None and time.monotonic() - snap[0] < CACHE_TTL:
-        return list(snap[1]), None, "live", 0
-
-    if _failing_recently():
-        # 刚刚才失败过。这时候再去试一次，多半还是同样的结果，
-        # 而每一次都要等满连接超时——连着没有出口的热点时尤其明显。
-        return _with_fallback(_fail["note"] or "Canvas 上次没取到数据。")
-
-    try:
-        client = CanvasClient(cfg["base"], cfg["token"])
-        svc = DDLService(client)
-        items = svc.pending(show_all=False)
-        skipped = list(getattr(svc, "skipped", []) or [])
-    except CanvasError as e:
-        note = f"Canvas 这次没取到数据：{e}"
-        _mark_failure(note)
-        return _with_fallback(note)
-    except Exception as e:                       # noqa: BLE001
-        # 最后一道网：Canvas 那条线上任何没预料到的异常，都不许变成 500 的 HTML 页
-        # （前端是按 JSON 解析响应的，回 HTML 只会显示"JSON.parse 失败"）
-        note = (f"Canvas 那一步出了没预料到的错（{type(e).__name__}: {e}）。"
-                "跑服务的那个终端里有完整 traceback。")
-        _mark_failure(note)
-        return _with_fallback(note)
-
-    _fail["at"] = None
-    _fail["note"] = ""
-
-    # 只拿到一部分课程时，不拿它覆盖上次完整的快照：那会把没取到的课程
-    # 从缓存里抹掉，看起来像是"那些作业消失了"。这次回答照样用新数据，
-    # 只是把"可能不全"说出来。
-    note = None
-    if skipped:
-        first = skipped[0]
-        note = (f"Canvas 这次有 {len(skipped)} 门课程没取到"
-                f"（{first.get('course') or first.get('course_id')}："
-                f"{str(first.get('error') or '')[:60]}），这份结果可能不全。")
-
-    # 完整抓取成功才落盘。内容没变就不重写，省 SD 卡的写入次数。
-    if not skipped:
+def _maintenance_loop():
+    """维护与网络拉取分开，回收站的到期清理无需等待云端。"""
+    while True:
         try:
-            same = (_canvas_sig(store.canvas_snapshot().get("items"))
-                    == _canvas_sig(items))
-            if not same or not store.canvas_snapshot().get("fetch_ok"):
-                store.save_canvas(datetime.now(timezone.utc), items, fetch_ok=True,
-                                  origin_device=store.device_id())
-        except Exception:                        # noqa: BLE001
-            pass                                 # 写缓存失败不影响这次回答
+            if store.purge_expired_manual():
+                _wake.set()
+        except Exception:
+            app.logger.exception("手动条目到期清理失败")
+        time.sleep(MAINTENANCE_INTERVAL)
 
-    with _cache_lock:
-        _cache["snap"] = (time.monotonic(), items)
-    return list(items), note, "live", 0
+
+def _canvas_loop():
+    while True:
+        _canvas_wake.clear()
+        try:
+            pull_canvas()
+        except Exception:
+            app.logger.exception("Canvas 后台拉取失败")
+        _canvas_wake.wait(timeout=CANVAS_PULL_INTERVAL)
 
 
 # ---------------------------------------------------------------- 工具
@@ -367,17 +332,13 @@ def _host_is_loopback():
     return BIND["host"] in ("127.0.0.1", "localhost", "::1")
 
 
-def _canvas_stale_seconds():
-    t = model.parse_dt(store.canvas_snapshot().get("fetched_at"))
-    if t is None:
-        return None
-    return max(0, int((datetime.now(timezone.utc) - t).total_seconds()))
-
-
 @app.get("/api/status")
 def api_status():
     cfg = config.load()
-    age = cache_age()
+    with store.transaction(write=False):
+        canvas_meta = store.canvas_meta()
+        pull_state = store.canvas_pull_state()
+    age = _canvas_age(canvas_meta["fetched_at"]) if canvas_meta["fetch_ok"] else None
     key_set = bool((cfg.get("access_key") or "").strip())
     return jsonify({
         "has_token": bool(cfg["token"]),
@@ -405,11 +366,14 @@ def api_status():
         "demo_banner": demo.BANNER,
         "demo_count": len(demo.items()),
         # Canvas 缓存
-        "cache_ttl": CACHE_TTL,
+        "cache_ttl": CANVAS_PULL_INTERVAL,
         "cache_age": round(age, 1) if age is not None else None,
         "canvas": {
-            "meta": store.canvas_meta(),
-            "stale_seconds": _canvas_stale_seconds(),
+            "meta": canvas_meta,
+            "stale_seconds": age,
+            "last_success_at": canvas_meta["fetched_at"] if canvas_meta["fetch_ok"] else None,
+            "last_attempt_at": pull_state.get("attempted_at"),
+            "last_error": pull_state.get("last_error"),
         },
         # 这台机器是谁、怎么被访问的
         "device_id": store.device_id(),
@@ -433,14 +397,14 @@ def api_status():
 def api_demo():
     """开关演示模式。
 
-    只把布尔标志落盘（app/data/demo.json），演示条目每次现生成，
+    只把布尔标志写入 SQLite，演示条目每次现生成，
     所以演示数据永远不会混进真实记录。
     """
     body = request.get_json(silent=True) or {}
     on = bool(body.get("on"))
     store.set_demo(on)
     if not on:
-        reset_cache()          # 关掉后下一次查询要拿真实数据
+        _canvas_wake.set()
     return jsonify({"ok": True, "demo": on,
                     "count": len(demo.items()) if on else 0,
                     "banner": demo.BANNER if on else ""})
@@ -459,6 +423,7 @@ def api_token():
     except CanvasError as e:
         return jsonify({"ok": False, "error": str(e)}), 400
     path = config.save_token(tok, config.load()["base"])
+    _canvas_wake.set()
     return jsonify({"ok": True, "name": me.get("name"),
                     "login_id": me.get("login_id"), "path": path})
 
@@ -629,8 +594,11 @@ def _prune_hides():
 def api_items():
     """条目列表（已合并隐藏）。
 
-    hidden=1 时反过来只给「被隐藏的那几条」，网页拿它做恢复。
+    hidden=1 返回隐藏的交我办日程，trashed=1 返回仍可恢复的手动条目。
     """
+    if request.args.get("trashed") == "1":
+        items = store.trashed_manual()
+        return jsonify(ok=True, items=items, count=len(items))
     if str(request.args.get("hidden") or "").lower() in ("1", "true", "yes"):
         items = store.hidden_calendar_items()
         for it in items:
@@ -732,7 +700,7 @@ def api_item_restore(item_id):
 
 # ---------------------------------------------------------------- 两台机器同步
 def _sync_pull(peer=None, key=None):
-    """向对端同步一次，并把结果记进 sync.json。失败抛 SyncError。"""
+    """向对端同步一次，并记录同步结果。失败抛 SyncError。"""
     cfg = config.load()
     peer = (peer or cfg.get("sync_peer") or "").strip()
     if not peer:
@@ -874,10 +842,9 @@ def api_query():
     except ValueError as e:
         return jsonify({"ok": False, "error": str(e)}), 400
 
-    if force_refresh:
-        reset_cache()
-
     demo_on = store.demo_on()
+    if force_refresh and not demo_on:
+        pull_canvas()
     warning = None
 
     # 1) 本机存的：交我办日程 + 手动录入，**已剔掉被隐藏的**；
@@ -904,10 +871,11 @@ def api_query():
 
     # cache_age 的含义是"这次回答用到的 Canvas 数据有多旧"，
     # 这次没碰 Canvas（演示模式、或者只问日程）时就该是空。
-    age = cache_age() if used_canvas else None
+    age = canvas_stale
     out = {"ok": True, "items": items, "parsed": parsed,
            "count": len(items), "kind": kind,
            "hidden_count": len(store.hidden_ids()),
+           "trashed_count": len(store.trashed_manual()),
            "range": range_id, "range_label": label,
            "window": q.span_label(span),
            "demo": demo_on,
@@ -964,6 +932,7 @@ def api_remind():
       stage=morning|evening|soon  只看某一个位（调试用）
       preview=1                   三个位都算一遍，不管现在几点（调试/演示用）
       limit=8                     每个位最多几条（超过的标 truncated）
+      seen_soon                   可重复传，排除已播过的提前提醒
 
     这个接口**不发网络请求**：只用本机已存的数据（Canvas 用上次抓取的缓存），
     断网也答得出来——早上八点还没连上网的时候正是要用它的时候。
@@ -980,16 +949,21 @@ def api_remind():
     limit = max(1, min(limit, 20))
 
     # 已剔掉被隐藏的条目：隐藏了就不该再被念出来
-    pool = list(store.effective_items())
-    if store.demo_on():
+    with store.transaction(write=False):
+        pool = list(store.effective_items())
+        demo_on = store.demo_on()
+        if not demo_on and store.canvas_meta()["fetch_ok"]:
+            pool += store.canvas_items()
+    if demo_on:
         pool += demo.items()
 
-    res = remind_mod.collect(pool, cfg=cfg, preview=preview, limit=limit)
+    res = remind_mod.collect(pool, cfg=cfg, preview=preview, limit=limit,
+                             seen_soon=request.args.getlist("seen_soon"))
     if stage:
         res["stages"] = [s for s in res["stages"] if s["stage"] == stage]
         res["due_count"] = len([s for s in res["stages"] if s["items"]])
         res["count"] = sum(s["count"] for s in res["stages"])
-    res["demo"] = store.demo_on()
+    res["demo"] = demo_on
     return jsonify({"ok": True, **res})
 
 
@@ -1012,7 +986,7 @@ def _sync_loop(peer=None, interval=None, key=None):
             try:
                 _sync_pull(peer=p, key=k)
             except sync_mod.SyncError:
-                pass                 # 状态已经记进 sync.json，界面上能看到
+                pass                 # 状态已经记录，界面上能看到
             except Exception as e:   # noqa: BLE001
                 try:
                     store.set_sync_state(last_attempt=_now_iso(), last_ok=False,
@@ -1104,6 +1078,10 @@ def main():
         print("  演示模式：已开启（不联网，数据是编的）")
     print("=" * 58)
 
+    if store.purge_expired_manual():
+        _wake.set()
+    threading.Thread(target=_maintenance_loop, daemon=True, name="naiwozhu-maintenance").start()
+    threading.Thread(target=_canvas_loop, daemon=True, name="naiwozhu-canvas").start()
     if peer:
         start_sync_thread(args.sync_peer or None, args.sync_interval, key or None)
 

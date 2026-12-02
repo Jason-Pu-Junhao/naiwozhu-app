@@ -23,7 +23,7 @@ import re
 import sys
 import threading
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 import config
 
@@ -59,7 +59,8 @@ PENDING_TIMEOUT = 15
 _pending = {}
 _last_write = {}          # {"id": 改/删掉的那条, "extra": 改期时新增的那条}，供「撤销」
 _busy = False             # 正在听 / 正在说：提醒线程要避开
-_spoken = set()           # 已念过的 remind_id（内存即可，重启重念比漏掉好）
+_spoken = set()           # 已念过的早晚总览
+_soon_spoken = {}        # 提前提醒 ID -> 开始时间戳
 _next_poll = [0.0]        # 下一次问「现在该念什么」的时间戳
 
 
@@ -92,12 +93,15 @@ def stale_note():
     return render(TEMPLATES["stale"], age=age)
 
 
-def say(key_or_text, **slots):
+def say(key_or_text, *, fallback_missing=False, **slots):
     """按模板说话；传进来的不是模板名时当作成品文本直接说。"""
     msg = render(TEMPLATES[key_or_text], **slots) if key_or_text in TEMPLATES else key_or_text
     print("[奶龙]", msg)
     if not NO_TTS:
-        speak(msg)
+        if fallback_missing:
+            speak(msg, fallback_missing=True)
+        else:
+            speak(msg)
 
 
 def handle(text):
@@ -129,7 +133,15 @@ def handle(text):
 
     items = res.get("items") or []
     kind = cmd["kind"]
+    canvas_note = _canvas_note(res)
+    if canvas_note:
+        say(canvas_note, fallback_missing=True)
     if not items:
+        if res.get("canvas_source") == "none":
+            note = _note_if_calendar(kind, None)
+            if note:
+                say(note)
+            return
         return say(render(TEMPLATES["none"], what=KIND_LABEL[kind]) + _note_if_calendar(kind, None))
 
     # 语音里不念整张表，只报数量 + 最急的一条，用户要细节会再问
@@ -150,11 +162,25 @@ def handle(text):
     return say(msg + _note_if_calendar(kind, first))
 
 
-def _note_if_calendar(kind, first):
-    """只有答案来自交我办（日程）时才提新鲜度。
+def _canvas_note(result):
+    if result.get("canvas_source") == "none":
+        return TEMPLATES["canvas.unavailable"]
+    if not result.get("warning"):
+        return ""
+    seconds = result.get("canvas_stale_seconds")
+    if seconds is None:
+        return ""
+    if seconds >= 86400:
+        age = cn_int(seconds // 86400) + "天"
+    elif seconds >= 3600:
+        age = cn_int(seconds // 3600) + "小时"
+    else:
+        age = cn_int(seconds // 60) + "分钟" if seconds >= 60 else "不到一分钟"
+    return render(TEMPLATES["canvas.stale"], age=age)
 
-    Canvas 是每次现抓、手动条目是本地即时写入，这两类不会因为登录态而变旧。
-    """
+
+def _note_if_calendar(kind, first):
+    """提示交我办离线快照的新鲜度。"""
     if kind == "deadline" or (first is not None and first.get("kind") == "deadline"):
         return ""
     return stale_note()
@@ -389,6 +415,22 @@ def _consume_pending(text):
         say("cancelled")
         return True
 
+    if step == "submission_pick":
+        choice = re.fullmatch(r"(?:选\s*)?(?:第\s*)?([0-9一二两三四五六七八九十]+)"
+                              r"\s*(?:条|个|项)?[。！!，,]?", text)
+        if choice or _is_yes(text):
+            idx = _num(choice[1]) if choice else None
+            if idx and 1 <= idx <= len(items):
+                item = items[idx - 1]
+                _pending.clear()
+                _say_submission(item["status"], item["title"])
+            else:
+                _pending["at"] = time.monotonic()
+                say("ask.pick")
+            return True
+        _pending.clear()
+        return False
+
     if step == "pick":
         idx = _ordinal_of(text, len(items))
         if not idx:
@@ -609,37 +651,40 @@ def _busy_now():
 
 
 def poll_reminders(preview=False, only_once=False):
-    """空闲时问一次电脑端「现在该念什么」，按 remind_id 去重后念出来。
-
-    失败/没到点都静默：提醒不是查询，挂了不该变成一句「出错了」。
-    """
+    """问电脑端该念什么。提前提醒用条目 ID 去重，早晚汇总用日期去重。"""
     if _busy_now():
         return
-    res = backend.remind(preview=preview, limit=3)
+    _prune_spoken()
+    res = backend.remind(preview=preview, limit=3, seen_soon=() if preview else _soon_spoken)
     if not res:
         return
     for stage in res.get("stages") or []:
-        rid = stage.get("remind_id") or ""
-        if rid and rid in _spoken:
-            continue
-        if _speak_stage(stage):
-            if rid:
+        if _busy_now():
+            return
+        if stage.get("stage") == "soon":
+            items = stage.get("items") or []
+            if not preview:
+                items = [it for it in items if it.get("remind_id") not in _soon_spoken]
+            if _speak_stage({**stage, "items": items}) and not preview:
+                for it in items[:3]:
+                    key = it.get("remind_id")
+                    when = _dt(it.get("at"))
+                    if key and when:
+                        _soon_spoken[key] = when.timestamp()
+        else:
+            rid = stage.get("remind_id")
+            if (preview or rid not in _spoken) and _speak_stage(stage) and rid and not preview:
                 _spoken.add(rid)
-            for it in stage.get("items") or []:
-                key = it.get("remind_id") or ""
-                if key:
-                    _spoken.add(key)
-    _prune_spoken()
 
 
 def _prune_spoken():
-    """只留今天的去重键，跑一周不会攒一堆。"""
-    today = date.today().isoformat()
-    if len(_spoken) < 100:
-        return
-    for key in list(_spoken):
-        if today not in key:
-            _spoken.discard(key)
+    # 当前日和前一日的总览都可能落在跨零点的提醒窗口中。
+    now = datetime.now(timezone(timedelta(hours=8)))
+    cutoff = (now.date() - timedelta(days=1)).isoformat()
+    _spoken.intersection_update({rid for rid in _spoken if rid.rsplit(":", 1)[-1] >= cutoff})
+    for key, start in list(_soon_spoken.items()):
+        if start <= now.timestamp():
+            del _soon_spoken[key]
 
 
 def _reminder_loop():

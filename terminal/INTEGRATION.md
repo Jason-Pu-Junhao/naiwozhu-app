@@ -33,6 +33,8 @@ POST /api/query
 POST /api/manual       {kind, title, due | start/end, location, course, note}
 DELETE /api/manual/<id>
 GET  /api/status
+POST /api/canvas/assignment-status  {course_kw, title_kw}
+    -> {ok, status, assignment?, candidates?}
 
 # 2026-11 电脑端新增（API.md §1.7–1.9、§2.5、§2.6）
 GET    /api/items[?kind=日程][&hidden=1]
@@ -54,6 +56,13 @@ deadline  {kind:"deadline", id, title, course, due_at, when_local, remaining, ov
 
 `editable` / `hideable` 按 id 前缀算：`manual-*` 可改可删，`cal-*`（交我办）只能隐藏，
 `canvas-*` 截止两种都不行。
+
+### 查询单项作业提交状态
+
+终端将「高数第三次作业我交了吗」解析为 `submission_status`，发送课程和作业名。
+服务端实时查询 Canvas，返回 `submitted`、`unsubmitted`、`unknown` 或 `not_found`。
+有多个匹配项时返回 `ambiguous` 和候选列表，终端读出课程、作业名和截止时间，
+用户说「第几条」后才读出所选作业的状态。
 
 ### 写条目：只在本机生效
 
@@ -86,11 +95,19 @@ deadline  {kind:"deadline", id, title, course, due_at, when_local, remaining, ov
 - 三个位：`morning`（08:00–12:00 今日 + 今日截止 + 已过期未交）、
   `evening`（22:00–次日 02:00 明日）、`soon`（日程开始前 60 分钟内）。
 - `stages` 为空 = 现在没到点，**终端什么都不说**，不是「出错了」。
-- `remind_id` 是去重键（整段一个、每条一个），终端记在内存里。
+- 早晚总览按日期去重。提前提醒按条目和开始时间去重，终端通过可重复的
+  `seen_soon` 查询参数回传已播 ID，服务端在截取条数前排除它们。去重记录存在终端内存中。
 - 终端实现：`backend.remind()`（超时 3 秒、失败返回 None）+ `assistant._reminder_loop()`
   后台线程（开机等 10 秒，之后每 180 秒在空闲时问一次；正在听 / 正在播报 / 正在多轮确认时跳过）。
 - 一个位最多念 3 条，`truncated` 为真时补一句「还有 N 条，问我」。
 - 时刻只念时分（`_hhmm()` 走 `human_time()` 同一套读法），不念日期、不念字段名。
+
+## 云端错误诊断
+
+终端的 `cloud_error.on_cloud_error(event)` 接收云识别和大模型的错误。
+事件含 `source`、`code`、`occurred_at`、`retryable`，默认在终端打印。
+`GET /api/status` 的 `canvas` 段提供最近一次拉取的 `last_error`、`last_attempt_at`
+以及最近完整快照的 `last_success_at`。
 
 ## 终端为什么传结构化参数，而不是把 text 丢过去
 

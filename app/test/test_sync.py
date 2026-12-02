@@ -339,7 +339,28 @@ def main():
     except sync.SyncError:
         check("handle_incoming 拒绝不认识的版本", True)
 
-    print("\n隐藏记录跟着同步走（可选段，版本号不动）")
+    print("\n到期清除与离线旧副本")
+    G, H = new_store("nwz-sync-g-"), new_store("nwz-sync-h-")
+    record = G.add_manual(model.KIND_DEADLINE, "离线端仍持有的旧内容", due="2026-12-31")
+    deleted = record["id"]
+    sync.handle_incoming(H, sync.build_bundle(G))
+    stale = sync.build_bundle(H)
+    G.delete_manual(deleted)
+    G.purge_expired_manual(datetime.now(model.CST) + timedelta(days=10, seconds=1))
+    result, _ = sync.handle_incoming(G, stale)
+    sync.handle_incoming(H, result)
+    check("★旧副本不能复活，且对端正文也被清除",
+          G.get_item(deleted) is None and H.get_item(deleted) is None
+          and G.purged_manual_ids() == H.purged_manual_ids() == [deleted])
+    check("同步包只包含清除 ID",
+          deleted in result["purged_manual_ids"] and not result["manual"])
+    try:
+        sync.handle_incoming(G, {**stale, "schema": 1})
+        check("旧协议明确拒绝", False)
+    except sync.SyncError:
+        check("旧协议明确拒绝", True)
+
+    print("\n隐藏记录跟着同步走")
     C, D = new_store("nwz-sync-c-"), new_store("nwz-sync-d-")
     C.replace_calendar("2026-10-01T10:00:00+08:00", [
         model.make_schedule("cal-1", "高等数学",
@@ -350,7 +371,7 @@ def main():
     C.set_hidden("cal-1")
     bundle = sync.build_bundle(C)
     check("包里带 hides 段", len(bundle.get("hides") or []) == 1, bundle.get("hides"))
-    check("★版本号没升（升了老对端会拒收）", bundle.get("schema") == 1, bundle.get("schema"))
+    check("★同步使用支持最终删除的版本", bundle.get("schema") == 2, bundle.get("schema"))
     check("summary 里有 hides 计数", sync.bundle_summary(bundle)["hides"] == 1)
 
     wrote = sync.apply_bundle(D, bundle)

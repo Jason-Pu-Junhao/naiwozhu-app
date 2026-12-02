@@ -225,19 +225,20 @@ def item_restore(item_id):
 
 # ---------------- 到点提醒 ----------------
 
-def remind(preview=False, limit=3, stage=None):
+def remind(preview=False, limit=3, stage=None, seen_soon=()):
     """现在该念什么。
 
     拿不到就返回 None：提醒服务挂了不该冒到播报层变成一句「出错了」。
     超时给 3 秒——它只是问一句，等待期间还得能听见唤醒词。
     """
-    q = ["limit=" + str(int(limit))]
+    q = [("limit", int(limit))]
     if preview:
-        q.append("preview=1")
+        q.append(("preview", 1))
     if stage:
-        q.append("stage=" + urllib.parse.quote(stage))
+        q.append(("stage", stage))
+    q.extend(("seen_soon", rid) for rid in seen_soon)
     try:
-        res = _call("/api/remind?" + "&".join(q), timeout=3)
+        res = _call("/api/remind?" + urllib.parse.urlencode(q), timeout=3)
     except Exception:
         return None
     if not isinstance(res, dict) or not res.get("ok"):

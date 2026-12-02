@@ -1,4 +1,4 @@
-"""用转写文本验证单项作业查询。只替换外部模型和 Canvas 的响应。"""
+"""验证终端查询、提醒与云端诊断。外部服务与语音播放用测试替身。"""
 import io
 import json
 import os
@@ -6,8 +6,9 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import URLError
 from urllib.parse import urlsplit
 
@@ -29,9 +30,12 @@ class SubmissionTest(unittest.TestCase):
         # 两端各有一个 config.py，先加载终端模块并恢复服务端的导入路径。
         with patch.object(sys, "path", [str(APP.parent / "terminal"), *sys.path]):
             import assistant
+            import cloud_asr
+            import cloud_error
             import llm
 
         cls.assistant, cls.llm = assistant, llm
+        cls.cloud_asr, cls.cloud_error = cloud_asr, cloud_error
         terminal_config = sys.modules.pop("config")
         cls.addClassCleanup(sys.modules.__setitem__, "config", terminal_config)
         tmp = tempfile.TemporaryDirectory(prefix="naiwozhu-submission-")
@@ -81,9 +85,9 @@ class SubmissionTest(unittest.TestCase):
         return response
 
     def backend_open(self, req, timeout):
-        path = urlsplit(req.full_url).path
-        self.backend_calls.append(path)
-        response = self.client.open(path, method=req.method, data=req.data,
+        url = urlsplit(req.full_url)
+        self.backend_calls.append(url.path)
+        response = self.client.open(url.path, query_string=url.query, method=req.method, data=req.data,
                                     content_type="application/json")
         self.assertEqual(response.status_code, 200)
         return io.BytesIO(response.data)
@@ -201,6 +205,46 @@ class SubmissionTest(unittest.TestCase):
         self.model.return_value = '{"intent":"query","kind":"deadline","range":"all"}'
         self.assertIn("你有四个作业没交", self.ask("我还有哪些作业没交？"))
         self.assertEqual(self.backend_calls, ["/api/query"])
+
+    def test_canvas_without_a_snapshot_is_not_an_empty_ddl_list(self):
+        self.model.return_value = '{"intent":"query","kind":"deadline","range":"all"}'
+        spoken = self.ask("我还有哪些作业没交？")
+        self.assertIn("暂时无法查询作业数据", spoken)
+        self.assertNotIn("没有作业", spoken)
+
+    def test_cloud_errors_emit_sanitized_diagnostics(self):
+        self.model.side_effect = self.llm.LLMError("sensitive upstream data", "rate_limited")
+        with patch.object(self.cloud_error, "on_cloud_error") as callback:
+            self.assertIn("模型那边没响应", self.ask())
+            event = callback.call_args.args[0]
+            self.assertEqual(set(event), {"source", "code", "occurred_at", "retryable"})
+            self.assertEqual((event["source"], event["code"], event["retryable"]),
+                             ("llm", "rate_limited", True))
+            provider = self.cloud_asr.config.CLOUD_ASR_PROVIDER
+            cloud = Mock(side_effect=TimeoutError("raw upstream text"))
+            with patch.dict(self.cloud_asr._PROVIDERS, {provider: cloud}):
+                self.assertIsNone(self.cloud_asr.transcribe(b""))
+            self.assertEqual(callback.call_args.args[0]["code"], "timeout")
+            self.assertEqual(callback.call_args.args[0]["source"], "asr")
+
+    def test_soon_reminders_deduplicate_and_play_the_next_batch(self):
+        assistant = self.assistant
+        assistant._spoken.clear()
+        assistant._soon_spoken.clear()
+        self.addCleanup(assistant._spoken.clear)
+        self.addCleanup(assistant._soon_spoken.clear)
+        now = datetime.now(timezone.utc)
+        for i in range(4):
+            item = self.server.store.add_manual("日程", f"短期事项{i}",
+                                                start=now + timedelta(minutes=10+i))
+            self.addCleanup(self.server.store.delete_manual, item["id"])
+        with patch.object(assistant, "say") as say:
+            assistant.poll_reminders()
+            assistant.poll_reminders()
+            assistant.poll_reminders()
+        calls = [call.args[0] for call in say.call_args_list]
+        for i in range(4):
+            self.assertEqual(sum(f"短期事项{i}" in text for text in calls), 1, calls)
 
 
 if __name__ == "__main__":

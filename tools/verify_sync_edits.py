@@ -100,11 +100,9 @@ def visible_manual_titles(st):
 
 def set_manual_time(st, item_id, updated_at):
     """把某条的 updated_at 改成指定值，用来精确模拟「谁在什么时间改的」。"""
-    doc = st._read(st.manual_path)
-    for it in doc["items"]:
-        if str(it.get("id")) == str(item_id):
-            it["updated_at"] = updated_at
-    st._write(st.manual_path, doc)
+    item = st._manual_record(item_id)
+    item["updated_at"] = updated_at
+    st._save_manual(item)
 
 
 def iso(dt):
@@ -316,10 +314,9 @@ def main():
         dropped = a.prune_hides(alive)
         check("刚产生的孤儿不急着清（keep_days 保护，避免对端还没收到就复活）",
               "cal-ghost" not in dropped, dropped)
-        doc = a._read(a.hides_path)          # 把孤儿伪装成 40 天前的
-        doc["items"]["cal-ghost"]["deleted_at"] = iso(T0 - timedelta(days=40))
-        doc["items"]["cal-ghost"]["updated_at"] = iso(T0 - timedelta(days=40))
-        a._write(a.hides_path, doc)
+        item = a._hide_record("cal-ghost")
+        item["deleted_at"] = item["updated_at"] = iso(T0 - timedelta(days=40))
+        a._save_hide(item)
         dropped = a.prune_hides(alive)
         check("放够时间的孤儿才会被清掉", "cal-ghost" in dropped, dropped)
 
@@ -343,14 +340,14 @@ def main():
         base_calendar(a, "2026-11-14T10:00:00+08:00")
         sync_both(a, b)
         a.set_hidden("cal-1001")
-        doc = a._read(a.hides_path)
-        doc["items"]["cal-1001"]["updated_at"] = iso(T0 + timedelta(minutes=5))
-        a._write(a.hides_path, doc)
+        item = a._hide_record("cal-1001")
+        item["updated_at"] = iso(T0 + timedelta(minutes=5))
+        a._save_hide(item)
         push(a, b)
         b.clear_hidden("cal-1001")
-        doc = b._read(b.hides_path)
-        doc["items"]["cal-1001"]["updated_at"] = iso(T0)
-        b._write(b.hides_path, doc)
+        item = b._hide_record("cal-1001")
+        item["updated_at"] = iso(T0)
+        b._save_hide(item)
         push(b, a)
         check("日历恢复同样不受对端时钟偏慢影响",
               a.hidden_ids() == b.hidden_ids() == set(),

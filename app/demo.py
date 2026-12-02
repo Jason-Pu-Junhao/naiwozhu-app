@@ -12,9 +12,7 @@
     所以每次调用都拿 now 重新算一遍。
 
 为什么只把开关落盘、条目本身不落盘
-    开关状态存在 app/data/demo.json，演示条目每次现生成。
-    这样演示数据**永远不可能混进真实数据文件**（calendar.json / manual.json），
-    把 app/data/ 删掉就等于彻底复原。
+    开关状态存在本地 SQLite，演示条目每次现生成。
 
 演示模式在服务端的语义（见 server.py）
     **用演示数据顶替 Canvas**：开着时不联网、不调 Canvas，

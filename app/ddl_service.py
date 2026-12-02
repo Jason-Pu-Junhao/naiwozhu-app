@@ -161,6 +161,7 @@ class DDLService:
             except Exception as e:                # noqa: BLE001
                 self.skipped.append({"course_id": cid,
                                      "course": cmap.get(cid, ""),
+                                     "code": getattr(e, "code", "unavailable"),
                                      "error": f"{type(e).__name__}: {e}"[:200]})
                 if self.verbose:
                     print(f"    [跳过] 课程 {cid}: {e}")

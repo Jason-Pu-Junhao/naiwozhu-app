@@ -16,7 +16,9 @@ PER_PAGE = 100
 
 
 class CanvasError(RuntimeError):
-    pass
+    def __init__(self, message, code="unavailable"):
+        super().__init__(message)
+        self.code = code
 
 
 class CanvasClient:
@@ -43,7 +45,7 @@ class CanvasClient:
             return r.json()
         except ValueError:
             raise CanvasError(
-                f"返回的不是 JSON（HTTP {r.status_code}）。前 200 字符：{r.text[:200]!r}"
+                f"返回的不是 JSON（HTTP {r.status_code}）。", "invalid_response"
             )
 
     def _get(self, url, params=None):
@@ -58,17 +60,20 @@ class CanvasClient:
             raise CanvasError(
                 f"连不上 {self.base}。先查网络：网断了、校园网没连上、"
                 f"或者终端里设了 HTTPS_PROXY 指向一个没开的代理。"
-                f"（原始错误：{str(e)[:200]}）"
-            )
+                "请检查连接。",
+                "timeout" if isinstance(e, requests.Timeout) else "unavailable",
+            ) from e
         if r.status_code == 401:
             raise CanvasError(
                 "401 未授权：令牌无效或已撤销。请重新在 "
-                f"{self.base}/profile/settings 生成一个。"
+                f"{self.base}/profile/settings 生成一个。", "auth"
             )
         if r.status_code == 403:
-            raise CanvasError(f"403 无权限访问 {url}")
+            raise CanvasError(f"403 无权限访问 {url}", "auth")
         if r.status_code >= 400:
-            raise CanvasError(f"HTTP {r.status_code} 访问 {url}\n{r.text[:300]}")
+            code = ("rate_limited" if r.status_code == 429
+                    else "unavailable" if r.status_code >= 500 else "invalid_response")
+            raise CanvasError(f"HTTP {r.status_code} 访问 {url}", code)
         return r
 
     @staticmethod
@@ -97,6 +102,8 @@ class CanvasClient:
             page += 1
             r = self._get(url, params if page == 1 else None)
             data = self._json(r)
+            if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
+                raise CanvasError("Canvas 分页返回的条目格式无效", "invalid_response")
             if self.verbose:
                 print(f"    [翻页] 第 {page} 页，{len(data)} 条")
             for item in data:

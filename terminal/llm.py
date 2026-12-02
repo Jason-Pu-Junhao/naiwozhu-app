@@ -21,6 +21,7 @@ import urllib.request
 from datetime import datetime, timedelta
 
 import config
+from cloud_error import CloudFailure, error_code, report_cloud_error
 
 _WEEK = "一二三四五六日"
 
@@ -92,7 +93,7 @@ class ConfigError(RuntimeError):
     """
 
 
-class LLMError(RuntimeError):
+class LLMError(CloudFailure):
     """模型这边的问题（超时、断网、限流、回包不是 JSON）。
 
     和 backend 的错误分开：两者都归成"网络不通"时，用户会去查错的那一头。
@@ -129,15 +130,23 @@ def _post(body, allow_retry=True):
         if e.code == 429 and allow_retry:     # 校内网关有速率限制，退一步重试一次
             time.sleep(1.5)
             return _post(body, allow_retry=False)
-        raise LLMError(f"模型接口返回 {e.code}：{e.read().decode('utf-8', 'ignore')[:120]}") from None
+        raise LLMError(f"模型接口返回 HTTP {e.code}", error_code(e)) from None
     except Exception as e:
         # 超时抛的是 TimeoutError、断网是 URLError、DNS 失败是 gaierror——
         # 它们不在同一个继承链上，逐个列会漏，这里统一归成一句话。
-        raise LLMError(f"模型接口不可用：{e}") from None
+        raise LLMError("模型接口不可用", error_code(e)) from None
 
 
 def parse(text):
     """返回统一格式的 dict；模型输出畸形时重试一次，还不行就抛异常。"""
+    try:
+        return _parse(text)
+    except LLMError as error:
+        report_cloud_error("llm", error)
+        raise
+
+
+def _parse(text):
     if not config.LLM_API_KEY:
         # 先说清楚是配置问题，别让 401 变成"网络不通"
         raise ConfigError(
@@ -153,16 +162,23 @@ def parse(text):
     }
     content = _post(body)
     try:
-        return _clean(json.loads(content))
-    except json.JSONDecodeError:
+        return _decode(content)
+    except (ValueError, TypeError):
         body["messages"] += [
             {"role": "assistant", "content": content},
             {"role": "user", "content": "上面不是合法 JSON，请只输出一个 JSON 对象。"},
         ]
         try:
-            return _clean(json.loads(_post(body)))
-        except json.JSONDecodeError:
-            raise LLMError("模型两次都回了非 JSON，先看看接口是不是换了模型") from None
+            return _decode(_post(body))
+        except (ValueError, TypeError):
+            raise LLMError("模型两次返回了无效的 JSON 对象", "invalid_response") from None
+
+
+def _decode(content):
+    value = json.loads(content)
+    if not isinstance(value, dict):
+        raise ValueError("模型输出需要是 JSON 对象")
+    return _clean(value)
 
 
 def _date_ok(s):

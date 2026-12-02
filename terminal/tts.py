@@ -35,6 +35,8 @@ TEMPLATES = {
     "nearest":        "最近的是{title}，{when}。",
     "nearest.loc":    "最近的是{title}，{when}，在{location}。",
     "stale":          "课表已经{age}没更新了，可能不是最新的。",
+    "canvas.unavailable": "暂时无法查询作业数据。",
+    "canvas.stale":   "作业数据来自{age}前的缓存。",
     "write.wip":      "这个我还改不了，得去电脑上的网页弄。",
     "fail":           "没办成，{reason}。",
     "unknown":        "这个我还不太会，你换个说法试试。",
@@ -279,7 +281,7 @@ def _system_say(text):
     subprocess.run([exe, "-v", "zh", text], check=False)
 
 
-def speak(text):
+def speak(text, *, fallback_missing=False):
     """拼出音频并播放；缺素材的片段跳过并汇总提示。"""
     if config.SYSTEM_TTS:            # 临时兜底，正式素材到位后不用它
         print("[tts] 系统语音（临时）")
@@ -303,6 +305,8 @@ def speak(text):
         if any(pause[i:i + n]):      # 片段内部跨了标点，额外补一个停顿
             clips.append(gap)
         i += n
+    if missing and fallback_missing:
+        return _system_say(text)
     if not clips:
         print("[tts] 还没有语音素材，先跑 python gen_voice.py。本该说：", flat)
         return
